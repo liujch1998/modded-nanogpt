@@ -104,6 +104,60 @@ can be skipped when reading for the algorithm. Every run log embeds the full sou
 
 Official records are timed on 8 NVIDIA H100 GPUs from https://app.primeintellect.ai/. PrimeIntellect has generously sponsored recent validation runs.
 
+### Optional infgram embeddings (track 1)
+
+After the standard setup, run `INFGRAM_EMB=1 ./run.sh`. With the flag unset or set to 0,
+the original recipe runs without opening an index or building the lookup library.
+
+This follows [OLMo's wolf branch](https://github.com/allenai/OLMo/tree/94f75730b6cd024f17d02695def356d519009024/infini_gram).
+For each token, the loader queries the input prefix within its packed attention segment.
+The model adds the mean of 20 continuation embeddings from the shared token embedding table
+to the input embedding, with weight 1. The existing hashed bigram and trigram features stay enabled.
+The CPU lookup happens before CUDA graph replay. The same feature is used for FineWeb validation
+and optional HellaSwag scoring.
+
+* `INFGRAM_INDEX` defaults to `~/v5_fineweb_10b_gpt2`. Supply a single reversed GPT-2 index
+  with little-endian uint16 `tokenized` and a byte-offset suffix `table`. Both are mapped read-only.
+  Before warmup, rank 0 loads both files into the shared Linux page cache. Each remaining rank
+  then populates its mapping. All ranks verify full residency before continuing. Allow RAM for
+  the entire index (67.48 GiB for this FineWeb index) plus training overhead. Linux can reclaim
+  pages under memory pressure. The run log reports preload time separately from training time.
+* `INFGRAM_METHOD_TRAIN` and `INFGRAM_METHOD_EVAL` each default to 5. Method 5 finds the longest
+  suffix with at least two matches and excludes occurrences of the one-token-longer suffix.
+  Method 2 samples without this exclusion. Both use deterministic, evenly spaced samples.
+  Within each segment, each worker interleaves eight binary searches for independent token
+  positions. Each search starts with the full available reversed prefix. Shorter contexts widen
+  the existing interval by probing its neighbors and finding the new boundaries. Method 5
+  reuses the previous interval as the exclusion set. No query crosses a segment boundary.
+* `INFGRAM_PREFETCH` defaults to 1 when infgram embeddings are enabled. Each rank submits segments to
+  a shared CPU thread pool in batch order. As soon as all segments of batch B have been assigned,
+  free workers can start batch C while other workers finish B. The loader keeps the next two
+  batches queued when available and can look farther ahead for row prefetching.
+  Training waits for a batch's result just before its forward pass. FineWeb validation overlaps
+  retrieval with batch preparation and row pulls, then completes all uploads before stopping the timer.
+  Set `INFGRAM_PREFETCH=0` for synchronous lookup. Optional HellaSwag scoring remains synchronous.
+* `INFGRAM_THREADS` sets CPU threads per rank (default 24, or 192 across eight ranks). Within each batch,
+  workers take one segment at a time in descending length order. Equal lengths retain
+  their original order in the queue. Results go directly to the original packed token positions.
+  The first lookup setup needs a C++17 compiler with OpenMP support (`CXX`, default `g++`).
+
+For held-out evaluation, check the index corpus for validation overlap. Method 5 cannot guarantee
+a held-out split. Retrieval adds CPU work and changes the inputs, so report these runs separately
+from the standard record recipe.
+
+To run 586 total training steps with the default infgram settings, use
+
+```bash
+INFGRAM_EMB=1 NUM_SCHEDULED_ITERATIONS=514 TRAIN_SEED=42 ./run.sh
+```
+
+The step override controls the base schedule. Track 1 adds 52 growth steps and 20 extension
+steps. For runs shorter than 586 steps, the final 250-step average of `value_embeds` starts
+before sparse Adam switches from updates every two steps to every four. Two early updates
+use the same combined decay as one later update. The default 1,194-step schedule is unchanged.
+
+Run the CPU tests with `python -m unittest discover -s tests`.
+
 ## Alternative: Running with Docker (recommended for precise timing)
 
 For cases where CUDA or NCCL versions aren't compatible with your current system setup, Docker can be a helpful alternative.

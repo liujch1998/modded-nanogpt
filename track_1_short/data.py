@@ -15,6 +15,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from track_1_short.config import VIRTUAL_SEQ_CAP
+from track_1_short.infgram import Infgram, PendingLookup
 from track_1_short.model.layers import next_multiple_of_n
 from track_1_short.ngram_table import ngram_row_ids
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
@@ -69,6 +70,17 @@ class Batch(NamedTuple):
     ngram_ids_cpu: np.ndarray  # the same, host: the row-pull want lists are built from it
     targets_cpu: Tensor    # host copy: the sampled-softmax candidate build reads targets without a D2H
     inputs_cpu: np.ndarray  # host copy: the value_embeds row-pull want lists are built from it
+    infgram_ids: Tensor | None = None  # [T, support], device
+    infgram_pending: PendingLookup | None = None  # CPU lookup owned by this batch
+
+    def resolve_infgram(self):
+        # Row and softmax prefetch can peek at this batch without waiting. Keep
+        # the device upload on the caller's stream, outside CUDA graph capture.
+        if self.infgram_pending is None:
+            return self
+        ids = self.infgram_pending.result().to(self.inputs.device, non_blocking=True)
+        return self._replace(infgram_ids=ids, infgram_pending=None)
+
 
 # Rows of the packed cu_seqlens table per local batch size (tokens per rank); 40960 is the batch-20 taper.
 TRAIN_MAX_NUM_DOCS = {16384: 64, 32768: 96, 40960: 128, 49152: 128}
@@ -153,7 +165,8 @@ def split_attention_segments(cum_lengths: Tensor, cap: int) -> Tensor:
     return torch.tensor(ends, dtype=cum_lengths.dtype)
 
 def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_len: int, staging: PinnedBatchStaging,
-                               align_to_bos: bool = True):
+                               align_to_bos: bool = True, infgram: Infgram | None = None, training: bool = True,
+                               infgram_pool: ThreadPoolExecutor | None = None):
     # align_to_bos: each sequence begins with Beginning of Sequence token, sequences truncated to max_seq_len
     # staging: the pinned slots every batch's H2D copies go through (perf/pinned_batches.py)
     rank = dist.get_rank()
@@ -220,10 +233,21 @@ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_l
         _inputs = _inputs.to(dtype=torch.int32)
         _targets = _targets.to(dtype=torch.int64)
         _cum_lengths = _cum_lengths.to(dtype=torch.int32)
+        # The CPU tensors belong to this batch, unlike the reusable pinned staging slots.
+        pending = None
+        if infgram is not None and infgram_pool is not None:
+            pending = infgram.submit(infgram_pool, _inputs, _cum_lengths, training=training)
         _ngram_ids = ngram_row_ids(_inputs)
         inputs, targets, cum_seqlens, ngram_ids = staging.upload(_inputs, _targets, _cum_lengths, _ngram_ids)
 
+        infgram_ids = None
+        if infgram is not None and pending is None:
+            candidates = infgram(_inputs, _cum_lengths, training=training)
+            infgram_ids = candidates.to(inputs.device, non_blocking=True)
+
         new_params = yield Batch(
+            infgram_ids=infgram_ids,
+            infgram_pending=pending,
             inputs=inputs,
             targets=targets,
             cum_seqlens=cum_seqlens,
@@ -271,6 +295,15 @@ class ScheduledBatches:
             assert self.next_index < len(self.steps) and self.steps[self.next_index] <= step, f"step {step} is not ahead"
             self._fetch_next()
         return self.ahead[step]
+
+    def for_forward(self, step: int) -> Batch:
+        batch = self.peek(step)
+        # Keep at least two future batches available for idle segment workers
+        # when row prefetch has not already looked farther ahead.
+        if batch.infgram_pending is not None:
+            while len(self.ahead) < 3 and self.next_index < len(self.steps):
+                self._fetch_next()
+        return batch.resolve_infgram()
 
     def take(self, step: int) -> Batch:
         batch = self.peek(step)

@@ -35,9 +35,10 @@ TAIL_AVG_PERIOD = 4
 TAIL_AVG_RATE = 4.0 / 53.0  # record #360's tuned lerp rate per tick (it is not derived from the window)
 
 VALUE_EMBED_AVG_WINDOW = 250
-# value_embeds updates every 4th step throughout the window (TailAverages asserts it), so this is the
-# tail-avg rate at the same tick spacing (record #360).
+# For short runs, the last 250 steps can include period-2 updates. Choose the
+# half-period rate so that two ticks retain the same history as one period-4 tick.
 VALUE_EMBED_AVG_RATE = TAIL_AVG_RATE
+VALUE_EMBED_AVG_RATE_PERIOD2 = 1.0 - math.sqrt(1.0 - VALUE_EMBED_AVG_RATE)
 
 BANK_BLEND_WINDOW = 298
 BANK_BLEND_PERIOD = 4  # ticks every 4th step (record #360)
@@ -63,6 +64,10 @@ class TailAccumulator:
     seeded: set[str] = field(default_factory=set)
 
 
+def value_embed_avg_rate(step: int) -> float:
+    return VALUE_EMBED_AVG_RATE_PERIOD2 if step < NGRAM_ADAM_PERIOD4_START else VALUE_EMBED_AVG_RATE
+
+
 def tail_ema_rate(step: int, total_steps: int) -> float | None:
     """EMA over the last TAIL_EMA_WINDOW steps, ticked only on odd (Adam) steps.
 
@@ -81,8 +86,6 @@ class TailAverages:
     def __init__(self, optimizer, rank: int, value_embed_updates: Callable[[int], bool], total_steps: int):
         """value_embed_updates(step): whether step's optimizer step wrote value_embeds (its update events).
         Ticking on any other step would re-sample a value the accumulator already holds."""
-        # The value-embed average's rate assumes the period-4 update cadence over its whole window.
-        assert total_steps - VALUE_EMBED_AVG_WINDOW >= NGRAM_ADAM_PERIOD4_START
         self.optimizer = optimizer
         self.rank = rank
         self.total_steps = total_steps
@@ -98,7 +101,7 @@ class TailAverages:
                             {"qk_bank": BANK_BLEND, "vo_bank": BANK_BLEND - RICHARDSON_W,
                              "mlp_bank": BANK_BLEND - RICHARDSON_W}),
             TailAccumulator("value-embed-avg", ("value_embeds",), VALUE_EMBED_AVG_WINDOW,
-                            lambda s, n: VALUE_EMBED_AVG_RATE if value_embed_updates(s) else None,
+                            lambda s, n: value_embed_avg_rate(s) if value_embed_updates(s) else None,
                             {"value_embeds": None}),
         ]
         # Allocate every buffer now: allocating on the first tick would land on the clock.

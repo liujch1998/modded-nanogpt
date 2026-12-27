@@ -17,6 +17,8 @@ from track_1_short.run_log import log_environment, read_source, start_run_log
 code = read_source(sys.argv[0])
 
 import copy
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import gc
 import time
 
@@ -38,6 +40,7 @@ from track_1_short.config import (
     WS_POST_YARN_EXT,
     Hyperparameters,
 )
+from track_1_short.infgram import Infgram
 from track_1_short.data import ScheduledBatches, cu_seqlens_rows, distributed_data_generator
 from track_1_short.distributed import setup_distributed
 from track_1_short.model.gpt import ATTN_BANK_ORDER, FP8_EXACT_SCALE_CALLS, GPT
@@ -97,7 +100,7 @@ def train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, bat
     # Before the forward, after the lm_head fp8 refresh just above: the candidates' lm_head rows. None on
     # full-softmax steps.
     sampled_loss = sampled_softmax.gather(step, lm_head_f8_col)
-    step_graphs.forward(step, batch, ngram_slots, training_manager.get_forward_args(sampled_loss))
+    step_graphs.forward(step, batches.for_forward(step), ngram_slots, training_manager.get_forward_args(sampled_loss))
     # Eager, between the two replays: the next cycle's row-id exchange hides under the backward.
     row_prefetch.after_forward(step)
     ngram_grad = step_graphs.backward()
@@ -114,6 +117,19 @@ def train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, bat
 
 
 def main():
+    infgram = Infgram.from_env()
+    prefetch = os.getenv("INFGRAM_PREFETCH", "1")
+    if infgram is not None and prefetch not in ("0", "1"):
+        raise ValueError("Set INFGRAM_PREFETCH to 0 or 1")
+    # One shared segment pool per rank. ScheduledBatches already
+    # bounds the lookahead and handles nonconsecutive warmup steps.
+    pool = (ThreadPoolExecutor(max_workers=infgram.threads, thread_name_prefix="infgram")
+            if infgram is not None and prefetch == "1" else nullcontext())
+    with pool as infgram_pool:
+        run(infgram, infgram_pool)
+
+
+def run(infgram, infgram_pool):
     args = Hyperparameters()
     env = setup_distributed()
     if args.train_seed is not None:
@@ -130,10 +146,12 @@ def main():
     def train_loader():
         return distributed_data_generator(
             args.train_files, TRAINING_STAGES[0].batch_size, TRAINING_STAGES[0].train_max_seq_len, batch_staging,
+            infgram=infgram, infgram_pool=infgram_pool,
         )
 
     def val_loader():
-        return distributed_data_generator(args.val_files, args.val_batch_size, -1, batch_staging, align_to_bos=False)
+        return distributed_data_generator(args.val_files, args.val_batch_size, -1, batch_staging, align_to_bos=False,
+                                          infgram=infgram, training=False, infgram_pool=infgram_pool)
 
     training_schedule = TrainingSchedule(
         TRAINING_STAGES, args.num_scheduled_iterations, args.num_extension_iterations, device=env.device,
@@ -142,6 +160,21 @@ def main():
 
     print0, flush_log = start_run_log(env.master_process, args.run_id)
     log_environment(print0, code)
+    if infgram is not None:
+        print0(f"Infgram embeddings: {infgram.path}, train={infgram.method_train}, eval={infgram.method_eval}, "
+               f"support={infgram.support}, min_count={infgram.min_count}, threads={infgram.threads}, "
+               f"prefetch={infgram_pool is not None}", console=True)
+        # Warm the shared file cache once, then populate each other rank's page tables.
+        started = time.perf_counter()
+        print0("Preloading infgram tokenized and table into RAM", console=True)
+        if env.master_process:
+            index_bytes = infgram.preload()
+        dist.barrier()
+        if not env.master_process:
+            index_bytes = infgram.preload()
+        dist.barrier()
+        print0(f"Infgram preload verified on {env.world_size} ranks: {index_bytes / 2**30:.2f} GiB "
+               f"resident in {time.perf_counter() - started:.2f}s", console=True)
     flush_log()
 
     ########################################
@@ -355,6 +388,9 @@ def main():
             val_pulls = ngram_table.eval_pulls([batch.ngram_ids for batch in val_batches])
             for pull in val_pulls:
                 ngram_table.land(pull)
+            # Account for validation retrieval and uploads under the same timer as synchronous runs.
+            if infgram_pool is not None:
+                val_batches = [batch.resolve_infgram() for batch in val_batches]
             # stop the clock
             torch.cuda.synchronize()
             training_time_ms += 1000 * (time.perf_counter() - t0)
@@ -364,7 +400,7 @@ def main():
                 for batch, pull in zip(val_batches, val_pulls):
                     ngram_table.land(pull)
                     val_loss += model(batch.inputs, batch.targets, batch.cum_seqlens, ngram_table.slots(pull, batch.ngram_ids),
-                                      training_manager.get_forward_args()).mean()
+                                      training_manager.get_forward_args(), infgram_ids=batch.infgram_ids).mean()
             val_loss /= val_steps
             del val_batches, val_pulls
             dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
@@ -408,7 +444,7 @@ def main():
             return ngram_table.load_eval_batch(ngram_row_ids(inputs).to(env.device))
 
         hellaswag.evaluate(model=model, schedule_cfg=training_manager.get_forward_args(),
-                           seq_len=val_tokens_per_rank, get_bigram_hash=ngram_cache_slots, print0=print0)
+                           seq_len=val_tokens_per_rank, get_bigram_hash=ngram_cache_slots, print0=print0, infgram=infgram)
 
     print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
            f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)

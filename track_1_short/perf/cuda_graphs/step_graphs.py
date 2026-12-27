@@ -67,14 +67,17 @@ class StaticInputs:
     ngram_slots: Tensor
     mtp_weights: Tensor
     prefix_weight: Tensor
+    infgram_ids: Tensor | None = None
 
     def buffers(self):
-        return (self.inputs, self.targets, self.cum_seqlens, self.ngram_slots, self.mtp_weights, self.prefix_weight)
+        base = (self.inputs, self.targets, self.cum_seqlens, self.ngram_slots, self.mtp_weights, self.prefix_weight)
+        return base if self.infgram_ids is None else (*base, self.infgram_ids)
 
 
 def step_inputs(batch: Batch, ngram_slots: Tensor, cfg: ForwardScheduleConfig):
     """This step's tensors, in StaticInputs order."""
-    return (batch.inputs, batch.targets, batch.cum_seqlens, ngram_slots, cfg.mtp_weights, cfg.prefix_weight)
+    base = (batch.inputs, batch.targets, batch.cum_seqlens, ngram_slots, cfg.mtp_weights, cfg.prefix_weight)
+    return base if batch.infgram_ids is None else (*base, batch.infgram_ids)
 
 
 @dataclass(slots=True)
@@ -139,7 +142,7 @@ class StepGraphs:
         the warm iterations and the self-check all run)."""
         s = cs.static
         return self.model(s.inputs, s.targets, s.cum_seqlens, s.ngram_slots, cs.cfg, ngram_sink=cs.ngram_sink,
-                          value_embed_grad=self.value_embeds.grad_accum).sum()
+                          value_embed_grad=self.value_embeds.grad_accum, infgram_ids=s.infgram_ids).sum()
 
     # ---- per step ----
 
@@ -161,7 +164,7 @@ class StepGraphs:
         assert self._attn_scales() == cs.attn_scales, f"step {step}: YaRN attention scale moved"
         # The candidate buffers of one P are allocated once, so the same object means the same addresses.
         assert cfg.sampled_loss is cs.cfg.sampled_loss
-        for dst, src in zip(cs.static.buffers(), step_inputs(batch, ngram_slots, cfg)):
+        for dst, src in zip(cs.static.buffers(), step_inputs(batch, ngram_slots, cfg), strict=True):
             dst.copy_(src)
         cs.forward.replay()
         if not fresh and key in self.unchecked:
@@ -264,6 +267,8 @@ class StepGraphs:
         for cs in self.captured.values():
             tag = "step_graph" + str(tuple(cs.key))
             for field in dataclasses.fields(cs.static):
+                if field.name == "infgram_ids" and cs.static.infgram_ids is None:
+                    continue
                 yield f"{tag}.{field.name}", getattr(cs.static, field.name)
             if cs.cfg.sampled_loss is not None:
                 for field in dataclasses.fields(cs.cfg.sampled_loss):
