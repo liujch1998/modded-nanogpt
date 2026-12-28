@@ -17,10 +17,12 @@ from dataclasses import dataclass
 # The hint preset uses a smaller transformer and a constant batch, following
 # https://github.com/KellerJordan/modded-nanogpt/pull/367.
 INFGRAM_RECIPE = os.getenv("INFGRAM_RECIPE", "mean")
-if INFGRAM_RECIPE not in ("mean", "hints"):
-    raise ValueError("INFGRAM_RECIPE must be 'mean' or 'hints'")
-USE_HINTS = INFGRAM_RECIPE == "hints"
-MODEL_DIM = 512 if USE_HINTS else 768
+if INFGRAM_RECIPE not in ("mean", "hints", "hints100b"):
+    raise ValueError("INFGRAM_RECIPE must be 'mean', 'hints' or 'hints100b'")
+HINTS_100B = INFGRAM_RECIPE == "hints100b"
+USE_HINTS = INFGRAM_RECIPE in ("hints", "hints100b")
+MODEL_DIM = 256 if HINTS_100B else (512 if USE_HINTS else 768)
+DEFAULT_SCHEDULED_ITERATIONS = 46 if HINTS_100B else (580 if USE_HINTS else 1122)
 
 
 @dataclass(slots=True)
@@ -34,8 +36,8 @@ class Hyperparameters:
     val_batch_size: int = 4 * 64 * 1024 * 8
     # schedule: the base step count of the main stages (SCHEDULE_GROWTH_STEPS are added on top), then
     # the extension stage. The override is for step-count sweeps (record #360's KX_STEPS).
-    num_scheduled_iterations: int = int(os.environ.get("NUM_SCHEDULED_ITERATIONS", "580" if USE_HINTS else "1122"))
-    num_extension_iterations: int = 10 if USE_HINTS else 20
+    num_scheduled_iterations: int = int(os.environ.get("NUM_SCHEDULED_ITERATIONS", DEFAULT_SCHEDULED_ITERATIONS))
+    num_extension_iterations: int = 4 if HINTS_100B else (10 if USE_HINTS else 20)
     # evaluation and logging
     run_id: str = f"{uuid.uuid4()}"
     # Every how many steps to evaluate val loss; 0 = only at the end (record #360: each intermediate
@@ -102,6 +104,10 @@ if USE_HINTS:
     for stage in TRAINING_STAGES:
         stage.batch_size = 8 * 2048 * 8
         stage.lr_mul = 1.0
+        if HINTS_100B:
+            stage.prefix_weights = (0.0,)
+            for weights in (stage.mtp_weights_start, stage.mtp_weights_end):
+                weights[1:] = [w * 0.5 for w in weights[1:]]
 
 assert VIRTUAL_SEQ_CAP % BLOCK_SIZE == 0
 assert any(s.train_max_seq_len > VIRTUAL_SEQ_CAP for s in TRAINING_STAGES), "VIRTUAL_SEQ_CAP would be inert"

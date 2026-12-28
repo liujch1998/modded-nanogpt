@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from track_1_short.config import HINTS_100B
 from track_1_short.infgram_pool import NativePool
 
 
@@ -20,16 +21,17 @@ def _load_library():
     source = Path(__file__).with_suffix(".cpp")
     with tempfile.TemporaryDirectory() as tmp:
         lib = Path(tmp) / "infgram.so"
+        flags = ["-DINFGRAM_100B"] if HINTS_100B else []
         subprocess.run([os.getenv("CXX", "g++"), "-std=c++17", "-O3", "-march=native", "-fopenmp", "-shared",
-                        "-fPIC", str(source), str(source.with_name("canonical_mask.cpp")), "-o", str(lib)], check=True)
+                        "-fPIC", *flags, str(source), str(source.with_name("canonical_mask.cpp")), "-o", str(lib)], check=True)
         library = ctypes.CDLL(str(lib))
     ptr, integer = ctypes.c_void_p, ctypes.c_int
     library.lookup.argtypes = [ptr, ptr, ctypes.c_int64, integer, ptr, ptr, *([integer] * 6), ptr, ptr, ptr, ptr, ptr]
     library.lookup.restype = integer
     library.lookup_segment.argtypes = [ptr, ptr, ctypes.c_int64, integer, ptr, *([integer] * 5), ptr, ptr, ptr, ptr, ptr]
     library.lookup_segment.restype = integer
-    library.pack_canonical_mask.argtypes = [integer, *([ptr] * 10)]
-    library.pack_canonical_mask.restype = None
+    library.pack_canonical_mask.argtypes = [integer, ctypes.c_char_p, *([ptr] * 6)]
+    library.pack_canonical_mask.restype = integer
     library.build_links.argtypes = [ptr, ptr, ctypes.c_int64, integer, ctypes.c_int64, ctypes.c_int64, integer, ptr, ptr]
     library.build_links.restype = integer
     library.build_minima.argtypes = [ptr, ctypes.c_int64, integer, ptr]
@@ -72,6 +74,7 @@ class Infgram:
             raise ValueError(f"Expected a reversed uint16 GPT-2 index at {self.path}")
         self.library = _load_library()
         self.pin_memory = False
+        self._validation_buffers = []
         self.match_info = bool(match_info)
         self.columns = support
         if self.match_info:
@@ -149,13 +152,35 @@ class Infgram:
     def directory_ptr(self):
         return None if self._directory is None else self._directory.ctypes.data
 
-    def preload(self):
-        """Fault in both read-only mappings, then verify their combined working set."""
-        files = (self.tokens, self.table)
-        for arr in files:
-            err = self.library.preload(arr.ctypes.data, arr.nbytes)
+    def token_frequencies(self, vocab_size):
+        """Estimate unigram frequencies from the same samples as Index::frequency."""
+        if self._directory is None:
+            raise RuntimeError("Build the infgram directory before reading its frequencies")
+        # The high two bytes of a 3-byte prefix bucket are a byte-swapped
+        # token ID. The directory holds one separator per 512 suffixes.
+        starts = self._directory.view(np.uint32)
+        keys = np.arange(vocab_size, dtype=np.uint16).byteswap().astype(np.int64) << 8
+        counts = starts[keys + 256] - starts[keys]
+        return counts.astype(np.float64) * 512 / self.tokens.size
+
+    def populate(self, arr):
+        # Bound each mmap operation so model initialization and CUDA
+        # compilation can acquire the process mapping lock between calls.
+        chunk = 256 * 1024 * 1024
+        for offset in range(0, arr.nbytes, chunk):
+            err = self.library.preload(arr.ctypes.data + offset, min(chunk, arr.nbytes - offset))
             if err:
                 raise OSError(err, os.strerror(err), arr.filename)
+
+    def preload(self):
+        """Fault in both read-only mappings, then verify their combined working set."""
+        for arr in (self.tokens, self.table):
+            self.populate(arr)
+        return self.verify_resident()
+
+    def verify_resident(self):
+        """Check residency without refaulting either file."""
+        files = (self.tokens, self.table)
         page_size = os.sysconf("SC_PAGE_SIZE")
         for arr in files:
             present = self.library.resident_pages(arr.ctypes.data, arr.nbytes)
@@ -172,10 +197,16 @@ class Infgram:
             return None
         if os.environ["INFGRAM_EMB"] != "1":
             raise ValueError("Set INFGRAM_EMB to 0 or 1")
-        return cls(os.getenv("INFGRAM_INDEX", "~/v5_fineweb_10b_gpt2"),
+        default_index = "~/v5_fineweb_100b_gpt2" if HINTS_100B else "~/v5_fineweb_10b_gpt2"
+        return cls(os.getenv("INFGRAM_INDEX", default_index),
                    method_train=int(os.getenv("INFGRAM_METHOD_TRAIN", "5")),
                    method_eval=int(os.getenv("INFGRAM_METHOD_EVAL", "5")),
                    threads=int(os.getenv("INFGRAM_THREADS", "24")), match_info=match_info)
+
+    def reserve_validation(self, batches, rows):
+        """Allocate empty output slots before the run. Only the validation reader consumes them."""
+        self._validation_buffers = [torch.empty((rows, self.columns), dtype=torch.int32, pin_memory=self.pin_memory)
+                                    for _ in range(batches)]
 
     def _prepare(self, inputs, cum_lengths, training):
         ids = np.ascontiguousarray(inputs, dtype=np.int32)
@@ -183,7 +214,10 @@ class Infgram:
         if (ids.ndim != 1 or bounds.ndim != 1 or len(bounds) < 2 or bounds[0] != 0
                 or bounds[-1] != len(ids) or np.any(bounds[1:] < bounds[:-1])):
             raise ValueError("Expected packed inputs and cumulative segment boundaries")
-        output = torch.empty((len(ids), self.columns), dtype=torch.int32, pin_memory=self.pin_memory)
+        if not training and self._validation_buffers and len(self._validation_buffers[-1]) == len(ids):
+            output = self._validation_buffers.pop()
+        else:
+            output = torch.empty((len(ids), self.columns), dtype=torch.int32, pin_memory=self.pin_memory)
         return ids, bounds, output, self.method_train if training else self.method_eval
 
     def _check(self, failed):

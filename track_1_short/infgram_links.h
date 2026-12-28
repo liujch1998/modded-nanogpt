@@ -9,6 +9,22 @@ struct Link {
 #pragma pack(pop)
 static_assert(sizeof(Link) == 3);
 
+// Compare up to 16 uint16 tokens per iteration without reading beyond
+// the shorter suffix. Used both when building links and resolving long ties.
+inline int prefix_length(const uint16_t *a, const uint16_t *b, int n) {
+    int i = 0;
+#ifdef __AVX2__
+    for (; i + 16 <= n; i += 16) {
+        auto x = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(a + i));
+        auto y = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + i));
+        unsigned differs = ~unsigned(_mm256_movemask_epi8(_mm256_cmpeq_epi16(x, y)));
+        if (differs) return i + __builtin_ctz(differs) / 2;
+    }
+#endif
+    while (i < n && a[i] == b[i]) ++i;
+    return i;
+}
+
 // A compact view of suffix-array order. Link i is the continuation at rank i
 // and its common prefix length with rank i-1, capped at 64 tokens. No queries
 // or model state are inputs to this table.
@@ -35,13 +51,14 @@ extern "C" int build_links(const uint16_t *tokens, const uint8_t *table, i64 cou
                 i64 pos = offset(base + j);
                 if (pos < 0) {failed = 1; pos = 0;}
                 __builtin_prefetch(tokens + pos - (pos > 0));
+                if (pos + 16 < count) __builtin_prefetch(tokens + pos + 16);
+                if (inverse) __builtin_prefetch(inverse + pos, 1);
                 locations[j] = pos;
             }
             for (int j = 0; j < active; ++j) {
                 i64 rank = base + j, pos = locations[j];
                 int n = std::min<i64>(Link::cap, count - std::max(prev, pos));
-                int l = 0;
-                while (l < n && tokens[prev + l] == tokens[pos + l]) ++l;
+                int l = prefix_length(tokens + prev, tokens + pos, n);
                 // Verify the prefix-order assumption before allowing range minima.
                 if (rank > 0) {
                     if (l < n) {

@@ -24,16 +24,18 @@ from dataclasses import dataclass, field
 import torch
 import torch.distributed as dist
 
-from track_1_short.config import USE_HINTS
+from track_1_short.config import HINTS_100B, USE_HINTS
 from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
 from track_1_short.perf.kernels.lerp import lerp_upcast_
 
-TAIL_EMA_WINDOW = 134 if USE_HINTS else 298
+TAIL_EMA_WINDOW = 20 if HINTS_100B else (134 if USE_HINTS else 298)
 TAIL_EMA_BLEND = 0.65
 
-TAIL_AVG_WINDOW = 113 if USE_HINTS else 250
+TAIL_AVG_WINDOW = 16 if HINTS_100B else (113 if USE_HINTS else 250)
 TAIL_AVG_PERIOD = 4
-TAIL_AVG_RATE = 4.0 / 53.0 * (1194 / 540) if USE_HINTS else 4.0 / 53.0  # record #360's tuned lerp rate per tick (it is not derived from the window)
+TAIL_AVG_RATE = 4.0 / 53.0 * (1194 / 540) if USE_HINTS else 4.0 / 53.0
+if HINTS_100B:
+    TAIL_AVG_RATE *= 3  # The short window contains only four averaging ticks.
 
 VALUE_EMBED_AVG_WINDOW = TAIL_AVG_WINDOW
 # For short runs, the last 250 steps can include period-2 updates. Choose the

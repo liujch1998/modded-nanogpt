@@ -1,6 +1,9 @@
 // Single-shard reversed GPT-2 index. Suffixes are ordered by bytes, not token IDs.
 // See allenai/OLMo (liujch1998/wolf), infini_gram/infini_gram.h, ntd_dense.
 #include <algorithm>
+#if defined(__AVX2__) || defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 #include <cerrno>
 #include <cstdint>
 #include <sys/mman.h>
@@ -182,7 +185,7 @@ struct Index {
     // prefix, preserving the hit's side of the insertion point. A mismatch
     // resumes ordinary lookup for all remaining lanes.
     int extend(const Search &last, Search *batch, int active) const {
-        if (!inverse || !directory || last.unique < 0 || batch[active - 1].length > max_ordered_query) return 0;
+        if (!inverse || !links || !directory || last.unique < 0) return 0;
         i64 pos = offset(last.unique);
         auto *start = reinterpret_cast<const uint32_t *>(directory);
         int j = 0;
@@ -196,10 +199,24 @@ struct Index {
             i64 base = i64(start[bucket]) * Prefix::stride;
             i64 rank = base + uint32_t(inverse[pos] - uint32_t(base));
             if (rank >= count || offset(rank) != pos) break;
+            // Beyond the index's ordering guarantee, extend only when
+            // the first 64 tokens already isolate this one suffix. Both
+            // adjacent links must certify that there is no unresolved tie.
+            if (s.length > max_ordered_query &&
+                (last.span + j + 1 < Link::cap || links[rank].length == Link::cap ||
+                 (rank + 1 < count && links[rank + 1].length == Link::cap))) break;
             s.lo = s.hi = rank + (last.unique < last.lo);
             s.unique = rank;
             s.span = last.span + j + 1;
             __builtin_prefetch(links + rank);
+            if (match_info && rank >= 42 && rank + 42 < count) {
+                // The two nearest cache lines on each side contain most
+                // of the additional votes for a small match interval.
+                for (int d : {21, 42}) {
+                    __builtin_prefetch(links + rank - d);
+                    __builtin_prefetch(links + rank + d);
+                }
+            }
             ++j;
         }
         return j;
@@ -289,9 +306,7 @@ struct Index {
         i64 pos = offset(rank);
         if (pos < 0) return -1;
         int n = std::min<i64>(count - pos, s.length);
-        int i = 0;
-        while (i < n && tokens[pos + i] == s.query[i]) ++i;
-        return i;
+        return prefix_length(tokens + pos, s.query, n);
     }
 
     // The first neighbor is known to match. Probe exponentially farther out,
@@ -435,7 +450,8 @@ struct Index {
         if (take) {
             i64 ranks[Neighbors::scan];
             for (int j = 0; j < take; ++j) {
-                i64 rank = matches.lo + (available * j + available / 2) / take;
+                // A contiguous sample needs no division.
+                i64 rank = matches.lo + (take == available ? j : (available * j + available / 2) / Neighbors::scan);
                 if (rank >= skip.lo) rank += skip.size();
                 if (links) __builtin_prefetch(links + rank);
                 ranks[j] = rank;
@@ -452,24 +468,46 @@ struct Index {
                 }
             }
         }
+        int rest = Neighbors::scan - take;
         int left = length, right = length;
-        for (int j = 0; j < Neighbors::scan - take && length > 1 && (left || right); ++j) {
-            bool before = (j & 1) == 0;
-            i64 rank = before ? matches.lo - 1 - j / 2 : matches.hi + j / 2;
-            int &level = before ? left : right;
-            if (rank < 0 || rank >= count) level = 0;
-            if (!level) continue;
-            if (links) {
-                level = std::min(level, int(links[rank + before].length));
-                if (level && level < length) result.add(links[rank].id, level);
-            } else {
-                // Also used during warmup while the links are being built.
-                level = common(rank, s);
-                if (level < 0) return false;
-                if (!level || level >= length) continue;
-                int id = continuation(offset(rank));
-                if (id > 50256) return false;
-                result.add(id, level);
+        if (links && length > 1 && matches.lo >= (rest + 1) / 2 && matches.hi + rest / 2 <= count) {
+            // Alternate left/right votes in the same order as the scalar
+            // fallback. Equal scores break ties by order of first appearance.
+            auto before = links + matches.lo;
+            auto after = links + matches.hi;
+            for (int i = 0; i < rest / 2; i += 20) {
+                __builtin_prefetch(before - 1 - i);
+                __builtin_prefetch(after + i);
+            }
+            for (int i = 0; i < rest / 2; ++i) {
+                left = std::min(left, int(before[-i].length));
+                right = std::min(right, int(after[i].length));
+                if (left && left < length) result.add(before[-1 - i].id, left);
+                if (right && right < length) result.add(after[i].id, right);
+            }
+            if (rest % 2) {
+                left = std::min(left, int(before[-rest / 2].length));
+                if (left && left < length) result.add(before[-1 - rest / 2].id, left);
+            }
+        } else {
+            for (int j = 0; j < rest && length > 1 && (left || right); ++j) {
+                bool before = (j & 1) == 0;
+                i64 rank = before ? matches.lo - 1 - j / 2 : matches.hi + j / 2;
+                int &level = before ? left : right;
+                if (rank < 0 || rank >= count) level = 0;
+                if (!level) continue;
+                if (links) {
+                    level = std::min(level, int(links[rank + before].length));
+                    if (level && level < length) result.add(links[rank].id, level);
+                } else {
+                    // Also used during warmup while the links are being built.
+                    level = common(rank, s);
+                    if (level < 0) return false;
+                    if (!level || level >= length) continue;
+                    int id = continuation(offset(rank));
+                    if (id > 50256) return false;
+                    result.add(id, level);
+                }
             }
         }
         result.write(length, primary, out);
@@ -479,12 +517,16 @@ struct Index {
     bool sample(Search &s, int method, int support, int min_count, int *out) const {
         Range matches{s.lo, s.lo}, skip{};
         int length = 0;
-        if (min_count == 2 && s.length <= max_ordered_query) {
+        if (min_count == 2 && (s.length <= max_ordered_query || s.unique >= 0)) {
             if (!nearest_two(s, matches, skip, length)) return false;
         }
         while (matches.size() < min_count) {
             // The old interval contains exactly the matches of the next
             // longer context, even when several absent lengths are skipped.
+            if (matches.size() == 1 && min_count == 2 && s.length > max_ordered_query) {
+                s.unique = matches.lo;
+                s.span = length;
+            }
             skip = matches;
             int left = common(matches.lo - 1, s), right = common(matches.hi, s);
             if (left < 0 || right < 0) return false;
@@ -526,17 +568,22 @@ struct Index {
         return true;
     }
 
-    bool segment(const int *input, int length, int method, int support, int min_count, int *out) const {
-        std::vector<uint16_t> reversed(input, input + length);
+    bool segment(const int *input, int length, int method, int support, int min_count, int *out,
+                 int from = 0, int stop = 0) const {
+        // A job writes search results only in [from, stop). Keep the whole
+        // input prefix available to every query, including the first in a job.
+        if (!stop) stop = length;
+        std::vector<uint16_t> reversed(input, input + stop);
         std::reverse(reversed.begin(), reversed.end());
         int *begin = out;
+        out += i64(from) * columns(support);
         Search last{};
-        for (int base = 0; base < length; base += lanes) {
+        for (int base = from; base < stop; base += lanes) {
             Search batch[lanes];
-            int active = std::min(lanes, length - base);
+            int active = std::min(lanes, stop - base);
             for (int j = 0; j < active; ++j) {
                 int end = base + j + 1;
-                batch[j] = {reversed.data() + length - end, end, 0, count, 0, 0};
+                batch[j] = {reversed.data() + stop - end, end, 0, count, 0, 0};
             }
             int known = extend(last, batch, active);
             if (known < active && (!bracket(batch + known, active - known) ||
@@ -561,7 +608,9 @@ struct Index {
             }
             last = batch[active - 1];
         }
-        if (match_info) {
+        // One pass in the first job owns all history columns. Other jobs
+        // only write the disjoint primary, confidence and neighbor columns.
+        if (match_info && from == 0) {
             LocalHistory history(length);
             RecentTokens recent;
             for (int t = 0; t < length; ++t) {

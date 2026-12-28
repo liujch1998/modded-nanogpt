@@ -34,6 +34,8 @@ from torch import nn
 # torch._inductor.config.coordinate_descent_tuning = True # we have banned this flag for new records because it causes compilation to take 30min
 from track_1_short.canonical_mask import BackgroundCanonicalMask
 from track_1_short.config import (
+    HINTS_100B,
+    INFGRAM_RECIPE,
     LR_COOLDOWN_FRAC,
     MODEL_DIM,
     USE_HINTS,
@@ -123,7 +125,7 @@ def train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, bat
 def main():
     infgram = Infgram.from_env(match_info=USE_HINTS)
     if USE_HINTS and infgram is None:
-        raise ValueError("INFGRAM_RECIPE=hints requires INFGRAM_EMB=1")
+        raise ValueError(f"INFGRAM_RECIPE={INFGRAM_RECIPE} requires INFGRAM_EMB=1")
     prefetch = os.getenv("INFGRAM_PREFETCH", "1")
     if infgram is not None and prefetch not in ("0", "1"):
         raise ValueError("Set INFGRAM_PREFETCH to 0 or 1")
@@ -176,25 +178,33 @@ def run(infgram, infgram_pool, cleanup):
     if infgram is not None:
         print0(f"Infgram embeddings: {infgram.path}, train={infgram.method_train}, eval={infgram.method_eval}, "
                f"support={infgram.support}, min_count={infgram.min_count}, threads={infgram.threads}, "
-               f"prefetch={infgram_pool is not None}, recipe={'hints' if USE_HINTS else 'mean'}", console=True)
-        # Warm the shared file cache once, then populate each other rank's page tables.
-        started = time.perf_counter()
-        print0("Preloading infgram tokenized and table into RAM", console=True)
-        if env.master_process:
-            index_bytes = infgram.preload()
-        dist.barrier()
-        if not env.master_process:
-            index_bytes = infgram.preload()
-        dist.barrier()
-        if USE_HINTS:
-            directory_bytes = infgram.build_directory()
-            dist.barrier()
-            print0(f"Infgram prefix directory {directory_bytes / 2**20:.1f} MiB per rank", console=True)
-        print0(f"Infgram preload verified on {env.world_size} ranks: {index_bytes / 2**30:.2f} GiB "
-               f"resident in {time.perf_counter() - started:.2f}s", console=True)
-        if USE_HINTS:
-            link_builder = LinkBuilder(infgram, env.rank, env.world_size)
+               f"prefetch={infgram_pool is not None}, recipe={INFGRAM_RECIPE}", console=True)
+        if HINTS_100B:
+            # Overlap the index-only work with graph compilation. publish()
+            # waits for the residency check on every rank before training.
+            print0("Preloading infgram and preparing shared links during warmup", console=True)
+            link_builder = LinkBuilder(infgram, env.rank, env.world_size, preload=True,
+                                       cache_dir=os.getenv("INFGRAM_LINK_CACHE"))
             cleanup.callback(link_builder.close)
+        else:
+            # Warm the shared file cache once, then populate each other rank's page tables.
+            started = time.perf_counter()
+            print0("Preloading infgram tokenized and table into RAM", console=True)
+            if env.master_process:
+                index_bytes = infgram.preload()
+            dist.barrier()
+            if not env.master_process:
+                index_bytes = infgram.preload()
+            dist.barrier()
+            if USE_HINTS:
+                directory_bytes = infgram.build_directory()
+                dist.barrier()
+                print0(f"Infgram prefix directory {directory_bytes / 2**20:.1f} MiB per rank", console=True)
+            print0(f"Infgram preload verified on {env.world_size} ranks: {index_bytes / 2**30:.2f} GiB "
+                   f"resident in {time.perf_counter() - started:.2f}s", console=True)
+            if USE_HINTS:
+                link_builder = LinkBuilder(infgram, env.rank, env.world_size)
+                cleanup.callback(link_builder.close)
     flush_log()
 
     ########################################
@@ -342,27 +352,45 @@ def run(infgram, infgram_pool, cleanup):
     if link_builder is not None:
         started = time.perf_counter()
         elapsed = link_builder.publish()
+        if HINTS_100B:
+            # Building the shared table can put pressure on the file cache.
+            # Recheck both index mappings after the table is in place.
+            index_bytes = infgram.verify_resident()
+            uncompiled_model.hints.initialize_bias(infgram.token_frequencies(uncompiled_model.vocab_size))
         dist.barrier()
-        print0(f"Infgram links {link_builder.nbytes / 2**30:.2f} GiB shared, rank 0 build {elapsed:.2f}s "
+        if HINTS_100B:
+            print0(f"Infgram preload verified on {env.world_size} ranks: {index_bytes / 2**30:.2f} GiB "
+                   f"resident, rank 0 preload and directory {link_builder.preload_time:.2f}s", console=True)
+        action = "reuse" if link_builder.reused else "build"
+        print0(f"Infgram links {link_builder.nbytes / 2**30:.2f} GiB shared, rank 0 {action} {elapsed:.2f}s "
                f"during warmup, join and map {time.perf_counter() - started:.2f}s", console=True)
+    assert args.val_tokens % args.val_batch_size == 0
+    val_steps = args.val_tokens // args.val_batch_size
     # Start independent CUDA work only after all graph captures are sealed.
     if infgram_pool is not None:
         if USE_HINTS:
             # The warmup executor is done. From here the native queue has
             # exclusive use of this rank's lookup threads and both readers.
             infgram_pool.shutdown()
-            infgram_pool = cleanup.enter_context(NativePool(infgram))
-        transfers = InfgramTransfers(env.device, infgram_pool, infgram.threads)
+            if HINTS_100B:
+                # The validation set is larger than this recipe's entire
+                # training run. Give it more workers when training is caught up.
+                workers = infgram.threads
+                if args.val_loss_every == 0:
+                    infgram.reserve_validation(val_steps, val_tokens_per_rank)
+                queue = NativePool(infgram, reserved=min(workers // 4, 6), spare=min(workers, 17))
+            else:
+                queue = NativePool(infgram)
+            infgram_pool = cleanup.enter_context(queue)
+        transfers = InfgramTransfers(env.device, infgram_pool, infgram.threads,
+                                     validation_depth=val_steps if HINTS_100B else 1)
         cleanup.callback(transfers.close)
-    assert args.val_tokens % args.val_batch_size == 0
-    val_steps = args.val_tokens // args.val_batch_size
     batches = ScheduledBatches(train_loader(), training_schedule, steps=range(training_schedule.total_steps))
     row_prefetch = RowPrefetch(ngram_table, value_embed_pull, batches, range(training_schedule.total_steps),
                                is_update_step, prefetch_staging)
 
-    # The canonical mask is only needed by the final validation, so rank 0 builds it in a child
-    # process while we train, and model.canon_mask stays all-zero == no masking until then, which
-    # is what the intermediate validations run with. Only the buffer is allocated here; the build
+    # Rank 0 builds the canonical mask while we train. Intermediate validations
+    # use the all-zero buffer. Only the buffer is allocated here. The build
     # is started below the clock, so its whole cost -- not just its use -- lands in the timed region.
     pack_mask = infgram.library.pack_canonical_mask if USE_HINTS else None
     canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=env.master_process, print0=print0, pack=pack_mask)
@@ -386,15 +414,20 @@ def run(infgram, infgram_pool, cleanup):
     # start the clock
     torch.cuda.synchronize()
     t0 = timer_start = time.perf_counter()
-    canon_mask_builder.start()
-    # Prefix-token table build, inside the timed region. The tokenizer was loaded at import
-    # (get_encoding is cached in tiktoken's registry), so this pays only the table construction,
-    # split across ranks: each builds one token bucket and the max over ranks is the whole table.
-    # In-place copy and reduce keep the buffer's tensor identity, which the compiled graph holds.
-    model.prefix_table.copy_(build_prefix_table_bucket(model.vocab_size, bucket=env.rank, num_buckets=env.world_size))
-    dist.all_reduce(model.prefix_table, op=dist.ReduceOp.MAX)
-    # The candidate build maps prefix targets on the host.
-    sampled_softmax.set_prefix_table(model.prefix_table.cpu().numpy())
+    # Let the initial training and validation queries enter the queue before
+    # the mask builder competes with the data loaders for the Python GIL.
+    mask_start = min(4, training_schedule.total_steps) if HINTS_100B else 0
+    if mask_start == 0:
+        canon_mask_builder.start()
+    if any(any(stage.prefix_weights) for stage in TRAINING_STAGES):
+        # Prefix-token table build, inside the timed region. The tokenizer was loaded at import
+        # (get_encoding is cached in tiktoken's registry), so this pays only the table construction,
+        # split across ranks: each builds one token bucket and the max over ranks is the whole table.
+        # In-place copy and reduce keep the buffer's tensor identity, which the compiled graph holds.
+        model.prefix_table.copy_(build_prefix_table_bucket(model.vocab_size, bucket=env.rank, num_buckets=env.world_size))
+        dist.all_reduce(model.prefix_table, op=dist.ReduceOp.MAX)
+        # The candidate build maps prefix targets on the host.
+        sampled_softmax.set_prefix_table(model.prefix_table.cpu().numpy())
     # Only input-dependent work can overlap training. All retrieval and data
     # transfer still runs under the timer, and model-dependent row pulls stay last.
     val_future = None
@@ -402,6 +435,8 @@ def run(infgram, infgram_pool, cleanup):
         val_future = transfers.prefetch_validation(val_loader, val_steps)
     # begin training
     for step in range(training_schedule.total_steps + 1):
+        if step == mask_start and step > 0:
+            canon_mask_builder.start()
         last_step = (step == training_schedule.total_steps)
         training_manager.advance_schedule(step)
         # --------------- VALIDATION SECTION -----------------

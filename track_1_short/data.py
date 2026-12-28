@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from track_1_short.config import USE_HINTS, VIRTUAL_SEQ_CAP
+from track_1_short.config import HINTS_100B, USE_HINTS, VIRTUAL_SEQ_CAP
 from track_1_short.infgram import Infgram
 from track_1_short.perf.infgram_prefetch import InfgramTransfers, PendingIDs
 from track_1_short.model.layers import next_multiple_of_n
@@ -110,6 +110,14 @@ class Shard:
         self.world_size = world_size
         self.i = 0
 
+        # The short schedule consumes only a fraction of the first shard.
+        # Find complete documents as needed instead of scanning two 100M
+        # token files at the same time as the first training steps.
+        self.scanned = 0
+        if HINTS_100B:
+            self.bos_idx = np.empty(0, dtype=np.int64)
+            return
+
         # Partial index now, full index async
         self.bos_idx = np.flatnonzero(tokens[:6_000_000].numpy() == BOS_ID)
         self._full_idx = None
@@ -117,6 +125,14 @@ class Shard:
         self._ready = threading.Event()
         self._loader_thread = threading.Thread(target=self._scan)
         self._loader_thread.start()
+
+    def _extend_index(self, idx):
+        # Always include a lookahead BOS or the actual end of the file.
+        while idx + 1 >= len(self.bos_idx) and self.scanned < self.size:
+            stop = min(self.size, self.scanned + 2 ** 21)
+            indices = np.flatnonzero(self.tokens[self.scanned:stop].numpy() == BOS_ID)
+            self.bos_idx = np.concatenate((self.bos_idx, indices + self.scanned))
+            self.scanned = stop
 
     def _scan(self):
         try:
@@ -135,7 +151,8 @@ class Shard:
             self.bos_idx = self._full_idx
 
     def next_batch(self, num_tokens_local: int, max_seq_len: int):
-        self._maybe_switch()
+        if not HINTS_100B:
+            self._maybe_switch()
         n = len(self.bos_idx)
         starts = [[] for _ in range(self.world_size)]
         ends = [[] for _ in range(self.world_size)]
@@ -144,7 +161,10 @@ class Shard:
         for r in range(self.world_size):
             cur_len = 0
             while cur_len <= num_tokens_local:
-                if idx + 1 >= n and self.bos_idx is not self._full_idx:
+                if HINTS_100B and idx + 1 >= n:
+                    self._extend_index(idx)
+                    n = len(self.bos_idx)
+                elif idx + 1 >= n and self.bos_idx is not self._full_idx:
                     # An unusually slow scan must not turn the end of the partial
                     # index into a document or shard boundary.
                     self._ready.wait()
@@ -167,7 +187,9 @@ class Shard:
 
     @staticmethod
     def load_async(file: Path, world_size: int = 1):
-        """Returns getter function for async shard loading"""
+        """Return a getter. Defer the next file on very short schedules."""
+        if HINTS_100B:
+            return lambda: Shard(_load_data_shard(file), world_size)
         result = {}
         ready = threading.Event()
         def load():

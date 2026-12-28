@@ -33,6 +33,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from track_1_short.config import HINTS_100B
 from track_1_short.perf.kernels.transpose import transpose_copy
 from track_1_short.perf.sampled_softmax_overlap import CandidateStaging, StagedCandidates
 from track_1_short.schedule import TrainingSchedule
@@ -47,6 +48,9 @@ CANDIDATES_BY_STAGE = {
     1: (10240,),
     2: (14336, 14336, 24576),
 }
+if HINTS_100B:
+    # Ramp earlier and use the full vocabulary for all four extension steps.
+    CANDIDATES_BY_STAGE.update({2: (14336, 24576), 3: (24576,)})
 ALL_CANDIDATE_COUNTS = tuple(sorted({p for counts in CANDIDATES_BY_STAGE.values() for p in counts}))
 # Coprime with the vocabulary, so k * stride mod V is a permutation (record #360).
 NEGATIVE_STRIDE = 20011

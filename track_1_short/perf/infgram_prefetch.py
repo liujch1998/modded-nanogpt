@@ -5,6 +5,7 @@ copy queue. A separate reader drives the same validation loader using CPU tensor
 at most a few segment jobs at a time to the shared lookup pool. Waiting for a validation
 result never blocks the training copy queue. Only the ID copies use the extra CUDA stream.
 """
+from collections import deque
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -60,7 +61,9 @@ class _Queued:
 
 
 class InfgramTransfers:
-    def __init__(self, device: torch.device, workers: ThreadPoolExecutor | NativePool, threads: int):
+    def __init__(self, device: torch.device, workers: ThreadPoolExecutor | NativePool, threads: int,
+                 validation_depth: int = 1):
+        self.validation_depth = validation_depth
         self.stream = torch.cuda.Stream(device=device)
         # Native workers manage their own priority queue. Limit the fallback
         # executor's outstanding validation work before it enters the FIFO.
@@ -89,10 +92,15 @@ class InfgramTransfers:
         # No shared pinned staging ring on this thread. The main thread uploads the
         # ordinary batch tensors once training is done, before the validation pulls.
         loader = val_loader(staging=None, pool=self.validation_pool)
+        # Keep multiple requests in flight. At the end of one request the
+        # workers can start the next while this thread enqueues the transfer.
+        pending = deque()
         batches = []
-        for _ in range(steps):
-            batch = next(loader)
-            batches.append(batch._replace(infgram_pending=self._copy(batch.infgram_pending)))
+        for i in range(steps):
+            pending.append(next(loader))
+            while pending and (len(pending) >= self.validation_depth or i + 1 == steps):
+                batch = pending.popleft()
+                batches.append(batch._replace(infgram_pending=self._copy(batch.infgram_pending)))
         return batches
 
     def prefetch_validation(self, val_loader, steps: int) -> Future:

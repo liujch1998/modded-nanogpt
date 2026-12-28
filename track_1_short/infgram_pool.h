@@ -10,7 +10,7 @@
 #include <thread>
 
 struct Request {
-    struct Segment { int start, length; };
+    struct Segment { int start, length, from, stop; };
     const int *input;
     int *output;
     int method;
@@ -24,7 +24,12 @@ struct Request {
         input(input), output(output), method(method), validation(validation) {
         for (int i = 0; i < n; ++i) {
             int length = bounds[i + 1] - bounds[i];
-            if (length > 0) segments.push_back({bounds[i], length});
+            // Split long validation documents by query position so that
+            // workers can return to training promptly between jobs.
+            const int limit = validation ? 1024 : length;
+            for (int from = 0; from < length; from += limit) {
+                segments.push_back({bounds[i], length, from, std::min(length, from + limit)});
+            }
         }
         std::stable_sort(segments.begin(), segments.end(), [](Segment a, Segment b) {
             return a.length > b.length;
@@ -68,7 +73,7 @@ class LookupPool {
             int error = 0;
             try {
                 error = !index.segment(task->input + span.start, span.length, task->method, support,
-                                       minimum, task->output + i64(span.start) * columns);
+                                       minimum, task->output + i64(span.start) * columns, span.from, span.stop);
             } catch (...) {
                 error = 2;
             }

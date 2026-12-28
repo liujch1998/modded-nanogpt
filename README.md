@@ -114,12 +114,15 @@ INFGRAM_EMB=1 ./run.sh
 
 # Smaller transformer with learned retrieval hints
 INFGRAM_EMB=1 INFGRAM_RECIPE=hints TRAIN_SEED=42 ./run.sh
+
+# Short schedule for ~/v5_fineweb_100b_gpt2
+INFGRAM_EMB=1 INFGRAM_RECIPE=hints100b TRAIN_SEED=42 ./run.sh
 ```
 
-Both recipes use the 20 method-5 candidates described in
+All three recipes use the 20 method-5 candidates described in
 [OLMo's wolf branch](https://github.com/allenai/OLMo/tree/94f75730b6cd024f17d02695def356d519009024/infini_gram).
 The query includes the current input and earlier tokens in the same packed attention segment.
-Targets never enter the lookup. Both recipes retain the learned hashed bigram and trigram tables.
+Targets never enter the lookup. All three retain the learned hashed bigram and trigram tables.
 
 * `INFGRAM_RECIPE=mean` is the default when `INFGRAM_EMB=1`. It adds the candidates' mean
   embedding to the input with weight 1. A Triton kernel reads and reduces the rows directly.
@@ -133,6 +136,12 @@ Targets never enter the lookup. Both recipes retain the learned hashed bigram an
   normalization. Each distinct candidate also gets a learned logit adjustment before the softcap.
   It depends on token ID, match confidence and votes. Sampled training updates only candidates
   present in that step's softmax. Full validation scores the entire vocabulary.
+* `INFGRAM_RECIPE=hints100b` uses the same hint sources with a 256-wide, two-head model
+  and 1,024-wide MLPs. It initializes the learned logit shifts from match strength, vote
+  fractions and token frequency estimates from the suffix directory. It uses a constant
+  learning rate schedule, a higher output learning rate and shorter weight averaging windows.
+  The default run uses 46 scheduled steps and four full-vocabulary extension steps, for
+  6,553,600 training tokens. Validation still scores all 10,485,760 tokens.
 
 #### How the hint model uses retrieved tokens
 
@@ -143,11 +152,11 @@ The lookup stops at the start of that attention segment, including when a long d
 | --- | --- | --- |
 | Highest matching order | The original 20 method-5 IDs, match length and eligible count | Mean embedding with three learned gates, plus a shift for each distinct suggested token |
 | Earlier text in the segment | Up to four continuations of the best local match, its length, count and distance | Input embedding for the match statistics and a separate shift for each continuation |
-| Wider sample | Up to 128 distinct tokens from up to 512 eligible suffixes | Smaller logit shifts based on match length, support, votes, agreement with the 20 IDs and token identity |
+| Wider sample | Up to 128 distinct tokens from up to 512 eligible suffixes for `hints` or 192 for `hints100b` | Smaller logit shifts based on match length, support, votes, agreement with the 20 IDs and token identity |
 
 The recent vocabulary holds up to 64 distinct input IDs in order of recency within the same
-segment. It ignores BOS and common tokens (at least 1,023 sampled directory entries out of
-roughly 20 million). Each token's shift depends on its corpus frequency, repetition count and
+segment. It ignores BOS and common tokens (at least 1,023 sampled directory entries).
+Each token's shift depends on its corpus frequency, repetition count and
 age, together with the current match length and logit after the other shifts.
 
 The wider sample first draws from the primary interval when it contains more than 20 eligible
@@ -159,42 +168,52 @@ The softcap, validation vocabulary, canonical tokenizer mask and scoring targets
 
 #### Lookup and timing
 
-* `INFGRAM_INDEX` defaults to `~/v5_fineweb_10b_gpt2`. Supply a single reversed GPT-2 index
+* `INFGRAM_INDEX` defaults to `~/v5_fineweb_100b_gpt2` for `hints100b` and
+  `~/v5_fineweb_10b_gpt2` for the other recipes. Supply a single reversed GPT-2 index
   with little-endian uint16 `tokenized` and a byte-offset suffix `table`. The first lookup needs a
   C++17 compiler with OpenMP support (`CXX`, default `g++`). Python calls the native library in
   each rank through ctypes.
-* Before warmup, rank 0 loads both files into the shared Linux page cache. Each other rank
+* With the 10B defaults, rank 0 loads both files into the shared Linux page cache before warmup. Each other rank
   populates its own read-only mapping. All ranks check full residency. Linux may reclaim pages
   under memory pressure. Allow RAM for the full index (67.48 GiB for this FineWeb index)
   and training overhead. The hint preset also builds a directory of sampled suffixes to narrow
   searches, about 373 MiB per rank on this index. Preload and directory build time are logged
   separately from the training timer.
-* The hint recipe needs an additional 67.8 GiB of free space on a shared RAM-backed
-  `/dev/shm` for this index. During warmup the eight ranks build a table of continuation
+* The hint recipes need additional shared RAM in `/dev/shm`, about 67.8 GiB for the 10B
+  index or 673.59 GiB for the 100B index. During warmup the eight ranks build a table of continuation
   tokens and adjacent common prefix lengths, a small hierarchy of minimum lengths and
   a reverse mapping from corpus positions to suffix ranks. The reverse mapping lets a
   verified, unique match extend by the next observed input. All three structures depend
   only on the index. The temporary file is unlinked after all ranks open it and released
   when the run closes. No files in the index directory are modified.
+* `hints100b` overlaps preload with model warmup. Allow 670.40 GiB for the index,
+  3.06 GiB per rank for the directory, the shared RAM above and training overhead.
+  All ranks verify that the full index is resident after the shared table is ready.
+  For repeated launches, optionally set `INFGRAM_LINK_CACHE` to a private directory
+  on a shared local RAM disk. This keeps the shared table after exit. The key includes
+  the index paths, file identities, sizes, timestamps and layout version. Use immutable
+  index files. Delete the cache files after the last run to free the RAM. The cache
+  contains no training or validation queries.
 * `INFGRAM_METHOD_TRAIN` and `INFGRAM_METHOD_EVAL` each default to 5. Method 5 finds the longest
   suffix with at least two matches and excludes the occurrences of the one-token-longer suffix.
   Method 2 samples without this exclusion. Both use deterministic, evenly spaced samples.
   Each worker interleaves eight independent binary searches. Neighboring suffixes identify
-  shorter contexts and their ranges. Queries longer than 2,560 tokens keep the full search
-  and original tie handling for indices that order only a bounded prefix.
+  shorter contexts and their ranges. Queries longer than 2,560 tokens fall back to the
+  original search and tie handling unless a match is verified unique within the ordered prefix.
 * `INFGRAM_THREADS` sets CPU search threads per rank (default 24, or 192 across eight ranks).
   With `INFGRAM_PREFETCH=1` (default), each rank queues segments in descending length within a
   batch. Once all segments are assigned, idle workers immediately take work from later batches.
   Workers write to the original packed positions in pinned memory. A CUDA stream uploads IDs
   in advance. The forward pass waits on an event for the batch it consumes.
 * For end-only validation, a background reader queues validation lookups in the same pool during
-  training. At 24 workers, up to three take validation jobs while training jobs are queued
-  and up to six while the queue is empty. Validation reads the final model's
+  training. At 24 workers, `hints` assigns up to three to validation with training jobs queued
+  and six with an empty training queue. The corresponding limits for `hints100b` are six and
+  17, with all five validation batches in flight. Validation reads the final model's
   learned rows after the last update. All lookups, batch transfers, and final row pulls are
   charged to the timer. As in the standard recipe, compilation, warmup, and the final validation
   forward pass are outside it. Use `INFGRAM_PREFETCH=0` for synchronous lookup.
 
-**Check your corpus before interpreting the result.** The local index used for tuning contained
+**Check your corpus before interpreting the result.** The local 100B index used for tuning contained
 148,816 of 148,860 disjoint, non-BOS, 64-token spans from the evaluated FineWeb validation slice.
 Method 5 does not guarantee a disjoint corpus. Treat scores on this index as measurements of
 this retrieval setup. They cannot establish held-out performance or a speedrun record.
@@ -202,9 +221,9 @@ this retrieval setup. They cannot establish held-out performance or a speedrun r
 `NUM_SCHEDULED_ITERATIONS` sets the main schedule before growth and extension. The original
 and mean recipes add 52 growth and 20 extension steps. For example, use
 `INFGRAM_EMB=1 NUM_SCHEDULED_ITERATIONS=514 TRAIN_SEED=42 ./run.sh` for 586 steps.
-The hint preset defaults to 580 scheduled steps and 10 extension steps. It processes
-131,072 tokens per update across eight GPUs, 16,384 per rank. Its default run therefore
-uses 77,332,480 training tokens. Validation scores 10,485,760 tokens. The log also reports
+Both hint presets process 131,072 tokens per update across eight GPUs, 16,384 per rank.
+`hints` defaults to 580 scheduled steps and 10 extension steps, for 77,332,480 training
+tokens. Validation scores 10,485,760 tokens. The log also reports
 elapsed time from the first timed training operation through the actual validation result.
 To include the initial preload, compilation and process shutdown, use
 `time env INFGRAM_EMB=1 INFGRAM_RECIPE=hints TRAIN_SEED=42 ./run.sh`.

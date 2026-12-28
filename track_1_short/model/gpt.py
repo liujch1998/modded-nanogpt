@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from track_1_short.config import MODEL_DIM, USE_HINTS
+from track_1_short.config import HINTS_100B, MODEL_DIM, USE_HINTS
 from track_1_short.model.infgram_hints import InfgramHints
 from track_1_short.perf.kernels.infgram_bias import shift_logits
 from track_1_short.perf.kernels.infgram_mean import InfgramMean
@@ -108,7 +108,7 @@ MUDD_GATE_SCALE = 0.1  # the gates' output scale at init; biases are stored pre-
 # MLP, slot 11 is PARALLEL_MLP_SLOT, slot 7 is dead (NO_MLP_LAYERS) but keeps the bank even.
 NUM_MLP_SLOTS = 12
 # MLP hidden size, cut from 4 * 768 = 3072 in record #360.
-MLP_HIDDEN_DIM = 1792 if USE_HINTS else 2816
+MLP_HIDDEN_DIM = 1024 if HINTS_100B else (1792 if USE_HINTS else 2816)
 
 # Static FP8 scales of the attention projection's input (e4m3, saturates entries beyond |8|) and of
 # its incoming gradient, both from record #360.

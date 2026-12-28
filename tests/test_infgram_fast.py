@@ -290,6 +290,20 @@ class RecipeConfigTest(unittest.TestCase):
         self.assertEqual(args.num_scheduled_iterations + args.num_extension_iterations, 590)
         self.assertEqual([stage.batch_size for stage in config["TRAINING_STAGES"]], [131072] * 5)
 
+    def test_100b_hint_default_schedule(self):
+        config = self.load(INFGRAM_EMB="1", INFGRAM_RECIPE="hints100b")
+        args = config["Hyperparameters"]()
+        self.assertTrue(config["USE_HINTS"])
+        self.assertTrue(config["HINTS_100B"])
+        self.assertEqual(config["MODEL_DIM"], 256)
+        self.assertEqual(config["SCHEDULE_GROWTH_STEPS"], 0)
+        self.assertEqual((args.num_scheduled_iterations, args.num_extension_iterations), (46, 4))
+        self.assertEqual(args.val_tokens, 10485760)
+        for stage in config["TRAINING_STAGES"]:
+            self.assertEqual(stage.batch_size, 131072)
+            self.assertEqual(stage.lr_mul, 1.0)
+            self.assertEqual(stage.prefix_weights, (0.0,))
+
     def test_hint_recipe_and_step_override(self):
         config = self.load(INFGRAM_EMB="1", INFGRAM_RECIPE="hints", NUM_SCHEDULED_ITERATIONS="720", TRAIN_SEED="0")
         args = config["Hyperparameters"]()

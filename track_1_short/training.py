@@ -4,10 +4,9 @@ from collections.abc import Callable
 
 import torch
 
-from track_1_short.config import BLOCK_SIZE, VIRTUAL_SEQ_CAP
+from track_1_short.config import BLOCK_SIZE, HINTS_100B, USE_HINTS, VIRTUAL_SEQ_CAP
 from track_1_short.model.gpt import ForwardScheduleConfig
 from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
-from track_1_short.config import USE_HINTS
 from track_1_short.optim.anvil import RAIL_ENGAGE_STEP, RAIL_FAST_BETA, RAIL_FAST_WEIGHT, AnvilAndAdam, AnvilBank
 from track_1_short.perf.row_prefetch import RowPrefetch
 from track_1_short.sampled_softmax import SampledLoss
@@ -93,8 +92,11 @@ class TrainingManager():
             for label, lr_mul in hints.items():
                 self.param_table[label] = dict(optim="adam", comms="replicated", adam_betas=(0.9, 0.99),
                                                lr_mul=lr_mul, wd_mul=0.0)
+            if HINTS_100B:
+                # Fit the vote corrections in a few dozen Adam updates.
+                self.param_table["hints.bias"].update(lr_mul=40.0, adam_betas=(0.8, 0.95))
             for label in ("lm_head", "embed"):
-                self.param_table[label]["lr_mul"] = 1.22
+                self.param_table[label]["lr_mul"] = 1.22 * 2.15 if HINTS_100B else 1.22
             self.param_table["qk_bank"].update(lr_mul=1.22, wd_mul=1.22)
             for label in ("mudd_w1", "mudd_gate_w1"):
                 self.param_table[label]["lr_mul"] *= 2

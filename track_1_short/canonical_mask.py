@@ -1,9 +1,11 @@
 """Canonical token masking for the final validation (record #350).
 
 GPT-2's tokenizer never emits certain (prev, cur) token pairs. At the final validation those
-tokens are masked out of the softmax, which can only lower the loss. The mask is built in a
-forked child process during training so its cost stays on the clock without stalling it.
+tokens are masked out of the softmax, which can only lower the loss. The hint recipes use
+a native packer on a background thread. The Python version runs in a forked process.
+Both build the mask during timed training.
 """
+from concurrent.futures import ThreadPoolExecutor
 import os
 import signal
 import time
@@ -49,6 +51,38 @@ def _ends_contraction(text: str) -> bool:
             return not before or _char_cls(before[-1]) in "LN"
     return False
 
+def _seam_classes(vocab_size, ranks):
+    # A contraction ends a pretoken, so it may never mask its successor.
+    start = np.full(vocab_size, _CLS.index("?"), dtype=np.uint8)
+    end = np.full_like(start, _CLS.index("?"))
+    closed = np.zeros(vocab_size, dtype=bool)
+    ascii_cls = bytes(_CLS.index(_char_cls(chr(i))) for i in range(128))
+    for token, tid in ranks.items():
+        start[tid] = ascii_cls[token[0]] if token[0] < 128 else _edge_cls(token, first=True)
+        end[tid] = ascii_cls[token[-1]] if token[-1] < 128 else _edge_cls(token, first=False)
+        if b"'" in token:
+            try:
+                closed[tid] = _ends_contraction(token.decode())
+            except UnicodeDecodeError:
+                pass
+    return start, end, closed
+
+
+def _pack_into(out: np.ndarray, ranks, pack):
+    vocab = out.shape[0]
+    assert out.dtype == np.uint8 and out.flags.c_contiguous and out.flags.writeable
+    assert vocab % 8 == 0 and out.shape == (vocab, vocab // 8) and _SEAM_OK.shape == (5, 5)
+    tokens = [b""] * vocab
+    for token, tid in ranks.items():
+        tokens[tid] = token
+    offsets = np.zeros(vocab + 1, dtype=np.int32)
+    np.cumsum(np.fromiter(map(len, tokens), dtype=np.int32), out=offsets[1:])
+    arrays = (offsets, *_seam_classes(vocab, ranks), _SEAM_OK, out)
+    err = pack(vocab, b"".join(tokens), *(a.ctypes.data for a in arrays))
+    if err:
+        raise RuntimeError(f"Failed to build canonical mask (error {err})")
+
+
 def build_canonical_mask(vocab_size: int, ranks: dict | None = None, pack=None) -> np.ndarray:
     """Bit-packed (vocab_size, vocab_size // 8) mask of non-canonical (prev, cur) pairs.
 
@@ -70,6 +104,10 @@ def build_canonical_mask(vocab_size: int, ranks: dict | None = None, pack=None) 
       survives re-encoding after all.
     """
     ranks = tiktoken.get_encoding("gpt2")._mergeable_ranks if ranks is None else ranks
+    if pack is not None:
+        mask = np.empty((vocab_size, vocab_size // 8), dtype=np.uint8)
+        _pack_into(mask, ranks, pack)
+        return mask
     tok = {v: k for k, v in ranks.items()}
     never = 1 << 30
 
@@ -107,41 +145,7 @@ def build_canonical_mask(vocab_size: int, ranks: dict | None = None, pack=None) 
 
     by_last, by_first = by_piece(lasts), by_piece(firsts)
 
-    # Pretokenizer class of each token end, and whether a token ends in a contraction
-    # pretoken -- nothing can extend one of those, so it may not mask anything.
-    end_cls = np.full(vocab_size, _CLS.index("?"), dtype=np.intp)
-    start_cls = np.full(vocab_size, _CLS.index("?"), dtype=np.intp)
-    closed = np.zeros(vocab_size, dtype=bool)
-    for tid, b in tok.items():
-        end_cls[tid], start_cls[tid] = _edge_cls(b, first=False), _edge_cls(b, first=True)
-        try:
-            closed[tid] = _ends_contraction(b.decode())
-        except UnicodeDecodeError:
-            pass  # ends mid-character, so it cannot end in a contraction
-
-    if pack is not None:
-        # In the hint recipe the lookup library also packs the mask, avoiding
-        # the full temporary matrix. The tokenizer and merge logic are shared.
-        assert vocab_size % 8 == 0 and _SEAM_OK.shape == (5, 5)
-
-        def flatten(trajectories):
-            # The extension indexes the ordered triples by piece ID.
-            ptr = np.zeros(vocab_size + 1, dtype=np.int32)
-            spans = []
-            for tid in range(vocab_size):
-                if tid in tok:
-                    spans.extend((t, s, e) for s, e, t in trajectories.get(tok[tid], ()))
-                ptr[tid + 1] = len(spans)
-            return ptr, np.asarray(spans, dtype=np.int32)
-
-        pairs = np.full((vocab_size, 2), -1, dtype=np.int32)
-        for rank, (a, b) in rules.items():
-            pairs[rank] = ranks[a], ranks[b]
-        mask = np.empty((vocab_size, vocab_size // 8), dtype=np.uint8)
-        arrays = (pairs, *flatten(by_last), *flatten(by_first), start_cls, end_cls, closed, _SEAM_OK, mask)
-        pack(vocab_size, *(arr.ctypes.data for arr in arrays))
-        return mask
-
+    start_cls, end_cls, closed = _seam_classes(vocab_size, ranks)
     mask = np.zeros((vocab_size, vocab_size), dtype=bool)
     for rank, (a, b) in rules.items():
         ps = np.array([p for s, e, p in by_last.get(a, ()) if s <= rank < e], dtype=np.intp)
@@ -153,11 +157,10 @@ def build_canonical_mask(vocab_size: int, ranks: dict | None = None, pack=None) 
     return np.packbits(mask, axis=1, bitorder="little")
 
 class BackgroundCanonicalMask:
-    """Builds the canonical mask concurrently with training, in a forked child process.
+    """Build on the clock, concurrently with training.
 
-    The build is a few seconds of pure-Python work, so running it in a thread would hold the GIL
-    and throttle the training loop's kernel launches. A forked child has its own interpreter and
-    only computes, writing the result into shared memory.
+    The native packer releases the GIL and writes into a pinned tensor. The
+    Python reference needs a separate interpreter to avoid blocking training.
     """
 
     def __init__(self, vocab_size: int, owner: bool, print0, pack=None):
@@ -166,9 +169,13 @@ class BackgroundCanonicalMask:
         self.print0 = print0
         self.buf = self.ranks = self.pid = None
         self.pinned = False
+        self.worker = None
         if owner:
+            self.ranks = tiktoken.get_encoding("gpt2")._mergeable_ranks
+            if self.pack is not None:
+                self.buf = torch.empty(vocab_size, vocab_size // 8, dtype=torch.uint8, pin_memory=True)
+                return
             self.buf = torch.empty(vocab_size, vocab_size // 8, dtype=torch.uint8).share_memory_()
-            self.ranks = tiktoken.get_encoding("gpt2")._mergeable_ranks  # cached, but takes a lock
             # Page-lock the buffer so that collect's H2D is a direct DMA rather than a staged
             # copy, roughly 10ms instead of 50. Registering is itself slow, which is why it
             # belongs here, before the clock. The mapping is MAP_SHARED, so the child still
@@ -183,13 +190,17 @@ class BackgroundCanonicalMask:
     def start(self):
         if self.buf is None:
             return
+        if self.pack is not None:
+            self.worker = ThreadPoolExecutor(1, thread_name_prefix="canonical_mask")
+            self.job = self.worker.submit(_pack_into, self.buf.numpy(), self.ranks, self.pack)
+            return
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)  # fork out of a threaded process
             self.pid = os.fork()
         if self.pid == 0:
             code = 1
             try:
-                np.copyto(self.buf.numpy(), build_canonical_mask(self.vocab_size, self.ranks, self.pack))
+                np.copyto(self.buf.numpy(), build_canonical_mask(self.vocab_size, self.ranks))
                 code = 0
             except BaseException:
                 traceback.print_exc()
@@ -197,6 +208,13 @@ class BackgroundCanonicalMask:
 
     def wait(self, timeout=60.0):
         """Block until the mask is ready. Called from the timed region."""
+        if self.worker is not None:
+            try:
+                self.job.result()
+            finally:
+                self.worker.shutdown()
+                self.worker = None
+            return
         if self.pid is None:
             return
         deadline = time.perf_counter() + timeout
@@ -209,13 +227,15 @@ class BackgroundCanonicalMask:
         self.pid = None
         if reaped[1]:
             self.print0(f"WARNING: background canonical mask build failed ({reaped[1]}), building it inline", console=True)
-            np.copyto(self.buf.numpy(), build_canonical_mask(self.vocab_size, self.ranks, self.pack))
+            np.copyto(self.buf.numpy(), build_canonical_mask(self.vocab_size, self.ranks))
 
     def collect(self, out: Tensor):
         """Fill `out` on every rank, then release the shared buffer."""
-        assert self.pid is None, "collect before wait"
+        assert self.pid is None and self.worker is None, "collect before wait"
         if self.buf is not None:
-            out.copy_(self.buf)  # kept blocking: the source is released just below
+            # PyTorch tracks nonblocking reads of its pinned allocation.
+            # The manually registered fork buffer must be copied before unregister.
+            out.copy_(self.buf, non_blocking=self.pack is not None)
             if self.pinned:
                 torch.cuda.cudart().cudaHostUnregister(self.buf.data_ptr())
         dist.broadcast(out, 0)

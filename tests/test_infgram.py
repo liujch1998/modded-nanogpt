@@ -44,6 +44,51 @@ class InfgramTests(unittest.TestCase):
         with NativePool(engine) as pool:
             torch.testing.assert_close(engine.submit(pool, tokens, bounds, training=True).result(), reference)
 
+    def test_links_reused_only_after_complete_build(self):
+        from track_1_short.infgram_links import LinkBuilder
+        directory = self.path / "cache"
+
+        def launch():
+            engine = Infgram(self.path, threads=2, match_info=True)
+            job = LinkBuilder(engine, 0, 1, preload=True, cache_dir=directory)
+            self.addCleanup(job.close)
+            return engine, job
+
+        engine, job = launch()
+        self.assertFalse(job.reused)
+        job.future.result()
+        self.assertFalse(job.cache.exists())
+        job.publish()
+        self.assertEqual(job.cache.stat().st_size, job.nbytes)
+        inputs = [1, 2, 3, 4, 2]
+        reference = engine(inputs, [0, len(inputs)], training=False)
+
+        other, reuse = launch()
+        self.assertTrue(reuse.reused)
+        reuse.publish()
+        self.assertGreater(reuse.preload_time, 0)
+        self.assertFalse(other._links.flags.writeable)
+        torch.testing.assert_close(other(inputs, [0, len(inputs)], training=False), reference)
+
+        # A replaced index file of the same size must invalidate the cache.
+        table = self.path / "table"
+        replacement = self.path / "replacement"
+        replacement.write_bytes(table.read_bytes())
+        replacement.replace(table)
+        _, fresh = launch()
+        self.assertFalse(fresh.reused)
+        self.assertNotEqual(fresh.cache, reuse.cache)
+
+    def test_links_cache_rejects_truncated_file(self):
+        from track_1_short.infgram_links import LinkBuilder, _cache_file
+        engine = Infgram(self.path)
+        path = _cache_file(engine, self.path)
+        path.write_bytes(b"incomplete")
+        job = LinkBuilder(engine, 0, 1, cache_dir=self.path)
+        self.addCleanup(job.close)
+        with self.assertRaisesRegex(ValueError, "cache size"):
+            job.publish()
+
     def test_incremental_unique_matches_and_fallback(self):
         # Unique, continuing suffixes, including low/high byte ordering,
         # a repeated phrase and a disagreement in the middle of a block.
@@ -455,6 +500,10 @@ class InfgramTests(unittest.TestCase):
             engine = Infgram(path, method_eval=2, threads=2, match_info=True)
             expected = [engine(seq, bounds, training=train) for train in (False, True)]
             self.assertGreater(engine.build_directory(), 0)
+            # Each complete 512-suffix block contributes its last token.
+            sampled = tokens[ranks[511::512]]
+            counts = np.bincount(sampled, minlength=65536)[:50304]
+            np.testing.assert_allclose(engine.token_frequencies(50304), counts * 512 / size)
             old_storage = engine._directory
             engine.build_directory()
             self.assertIs(old_storage, engine._directory)
@@ -471,6 +520,25 @@ class InfgramTests(unittest.TestCase):
                     changed = seq[:16] + [32] * (len(seq) - 16)
                     other = engine(changed, bounds, training=train)
                     self.assertTrue(torch.equal(direct[:16], other[:16]))
+
+    def test_short_hint_initialization_preserves_graph_addresses(self):
+        from track_1_short.model.infgram_hints import InfgramHints
+        from track_1_short.perf.kernels.infgram_bias import BIAS_ROWS, NEIGHBOR_TOK
+
+        hints = InfgramHints(256, 50304)
+        before = hints.bias.data_ptr()
+        frequency = np.zeros(50304)
+        frequency[1:3] = [1e-4, 0.01]
+        hints.initialize_bias(frequency)
+        self.assertEqual(hints.bias.data_ptr(), before)
+        self.assertTrue(hints.bias.requires_grad)
+        self.assertTrue(torch.isfinite(hints.bias).all())
+        self.assertGreater(hints.bias[19], hints.bias[0])
+        for start in (BIAS_ROWS, NEIGHBOR_TOK):
+            rare, neutral, common = hints.bias[start:start+3]
+            self.assertGreater(rare, 0)
+            self.assertEqual(neutral, 0)
+            self.assertLess(common, 0)
 
     def test_mapped_shard_header_and_truncation(self):
         file = self.path / "shard.bin"
@@ -528,6 +596,55 @@ class InfgramTests(unittest.TestCase):
         self.assertTrue(expected.any())
         actual = build_canonical_mask(272, ranks, pack=engine.library.pack_canonical_mask)
         np.testing.assert_array_equal(actual, expected)
+
+    def test_validation_jobs_preserve_history_and_long_matches(self):
+        # Exercise chunk boundaries, the ordering cap, multiple documents,
+        # and a short tail. Use a single unaccelerated call as the oracle.
+        from track_1_short.infgram_links import LinkBuilder
+        rng = np.random.default_rng(371)
+        seq = rng.integers(0, 32, size=3401, dtype=np.int32)
+        raw = np.r_[65535, seq[::-1], 65535, seq[750:1792][::-1]].astype("<u2").tobytes()
+        ranks = sorted(range(0, len(raw), 2), key=lambda i: raw[i:])
+        (self.path / "tokenized").write_bytes(raw)
+        (self.path / "table").write_bytes(b"".join(i.to_bytes(5, "little") for i in ranks))
+        engine = Infgram(self.path, match_info=True, threads=4)
+        ids = np.r_[seq, seq[103:2139]].astype(np.int32)
+        edges = [0, len(seq), len(seq), len(ids)]
+        expected = engine(ids, edges, training=False)
+        engine.build_directory()
+        builder = LinkBuilder(engine, 0, 1)
+        self.addCleanup(builder.close)
+        builder.publish()
+        engine.reserve_validation(2, len(ids))
+        with NativePool(engine, reserved=1, spare=4) as pool:
+            a = engine.submit(pool, ids, edges, training=False)
+            edited = ids.copy()
+            edited[1031:] = 33
+            b = engine.submit(pool, edited, edges, training=False)
+            self.assertNotEqual(a.result().data_ptr(), b.result().data_ptr())
+            torch.testing.assert_close(a.result(), expected, rtol=0, atol=0)
+            torch.testing.assert_close(b.result()[:1031], expected[:1031], rtol=0, atol=0)
+
+    def test_incremental_shard_keeps_original_batch_boundaries(self):
+        # Force scans to stop in a document, including one larger than a block.
+        tokens = torch.zeros(2 ** 22 + 6000, dtype=torch.uint16)
+        for i in [0, 600, 2 ** 21 - 3, 2 ** 22 + 1, 2 ** 22 + 1000, 2 ** 22 + 2000, 2 ** 22 + 4000]:
+            tokens[i] = data.BOS_ID
+
+        def batches(incremental):
+            with patch.object(data, "HINTS_100B", incremental):
+                shard = data.Shard(tokens, world_size=2)
+                output = []
+                while True:
+                    try:
+                        output.append(shard.next_batch(895, 896))
+                    except StopIteration:
+                        break
+            return output
+
+        expected = batches(False)
+        self.assertGreaterEqual(len(expected), 2)
+        self.assertEqual(batches(True), expected)
 
     def test_very_long_queries_keep_reference_tie_order(self):
         # Simulate a suffix array sorted by a bounded prefix. Two long

@@ -3,10 +3,10 @@ from itertools import accumulate, pairwise
 
 import torch
 
-from track_1_short.config import SCHEDULE_GROWTH_STAGE, SCHEDULE_GROWTH_STEPS, USE_HINTS, TrainingStage
+from track_1_short.config import HINTS_100B, SCHEDULE_GROWTH_STAGE, SCHEDULE_GROWTH_STEPS, USE_HINTS, TrainingStage
 
 # The lr cooldown decays linearly to this absolute multiplier (record #360's code; its README says 0.20).
-LR_FLOOR = 0.30
+LR_FLOOR = 1.0 if HINTS_100B else 0.30
 
 class TrainingSchedule:
     """
