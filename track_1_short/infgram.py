@@ -12,20 +12,32 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from track_1_short.infgram_pool import NativePool
+
 
 @cache
 def _load_library():
     source = Path(__file__).with_suffix(".cpp")
     with tempfile.TemporaryDirectory() as tmp:
         lib = Path(tmp) / "infgram.so"
-        subprocess.run([os.getenv("CXX", "g++"), "-std=c++17", "-O3", "-fopenmp", "-shared",
-                        "-fPIC", str(source), "-o", str(lib)], check=True)
+        subprocess.run([os.getenv("CXX", "g++"), "-std=c++17", "-O3", "-march=native", "-fopenmp", "-shared",
+                        "-fPIC", str(source), str(source.with_name("canonical_mask.cpp")), "-o", str(lib)], check=True)
         library = ctypes.CDLL(str(lib))
     ptr, integer = ctypes.c_void_p, ctypes.c_int
-    library.lookup.argtypes = [ptr, ptr, ctypes.c_int64, integer, ptr, ptr, *([integer] * 5), ptr]
+    library.lookup.argtypes = [ptr, ptr, ctypes.c_int64, integer, ptr, ptr, *([integer] * 6), ptr, ptr, ptr, ptr, ptr]
     library.lookup.restype = integer
-    library.lookup_segment.argtypes = [ptr, ptr, ctypes.c_int64, integer, ptr, *([integer] * 4), ptr]
+    library.lookup_segment.argtypes = [ptr, ptr, ctypes.c_int64, integer, ptr, *([integer] * 5), ptr, ptr, ptr, ptr, ptr]
     library.lookup_segment.restype = integer
+    library.pack_canonical_mask.argtypes = [integer, *([ptr] * 10)]
+    library.pack_canonical_mask.restype = None
+    library.build_links.argtypes = [ptr, ptr, ctypes.c_int64, integer, ctypes.c_int64, ctypes.c_int64, integer, ptr, ptr]
+    library.build_links.restype = integer
+    library.build_minima.argtypes = [ptr, ctypes.c_int64, integer, ptr]
+    library.build_minima.restype = None
+    library.directory_bytes.argtypes = [ctypes.c_int64]
+    library.directory_bytes.restype = ctypes.c_size_t
+    library.build_directory.argtypes = [ptr, ptr, ctypes.c_int64, integer, integer, ptr]
+    library.build_directory.restype = integer
     library.preload.argtypes = library.resident_pages.argtypes = [ptr, ctypes.c_size_t]
     library.preload.restype = integer
     library.resident_pages.restype = ctypes.c_int64
@@ -44,7 +56,7 @@ class PendingLookup:
 
 
 class Infgram:
-    def __init__(self, path, method_train=5, method_eval=5, support=20, min_count=2, threads=1):
+    def __init__(self, path, method_train=5, method_eval=5, support=20, min_count=2, threads=1, match_info=False):
         if method_train not in (2, 5) or method_eval not in (2, 5):
             raise ValueError("Infgram methods must be 2 or 5")
         if min(support, min_count, threads) < 1:
@@ -59,6 +71,83 @@ class Infgram:
                 or not 1 <= self.width <= 8 or self.tokens.size < min_count):
             raise ValueError(f"Expected a reversed uint16 GPT-2 index at {self.path}")
         self.library = _load_library()
+        self.pin_memory = False
+        self.match_info = bool(match_info)
+        self.columns = support
+        if self.match_info:
+            self.columns += 8 + (128 + 64 if support == 20 else 0)
+        self._directory = None
+        self._links = None
+        self._minima = None
+        self._inverse = None
+
+    @property
+    def inverse_ptr(self):
+        return None if self._inverse is None else self._inverse.ctypes.data
+
+    @property
+    def minima_ptr(self):
+        return None if self._minima is None else self._minima.ctypes.data
+
+    @property
+    def links_ptr(self):
+        return None if self._links is None else self._links.ctypes.data
+
+    def _check_inverse(self, inverse):
+        if inverse is not None and (inverse.dtype != np.uint32 or not inverse.flags.c_contiguous
+                                    or inverse.size != self.tokens.size):
+            raise ValueError("Invalid infgram inverse table")
+
+    def build_links(self, dst, start, stop, inverse=None):
+        self._check_inverse(inverse)
+        if inverse is not None and not inverse.flags.writeable:
+            raise ValueError("Infgram inverse table must be writable")
+        if dst.nbytes != 3 * self.tokens.size or not dst.flags.c_contiguous or not dst.flags.writeable:
+            raise ValueError("Expected three writable contiguous bytes per suffix")
+        error = self.library.build_links(
+            self.tokens.ctypes.data, self.table.ctypes.data, self.tokens.size, self.width,
+            start, stop, self.threads, dst.ctypes.data,
+            None if inverse is None else inverse.ctypes.data)
+        if error & 2:
+            raise ValueError("The suffix index must be byte sorted to at least 64 tokens")
+        self._check(error)
+
+    def use_links(self, links, minima=None, inverse=None):
+        if links.nbytes != 3 * self.tokens.size or not links.flags.c_contiguous:
+            raise ValueError("Invalid size or layout of infgram links")
+        if isinstance(links, np.memmap):
+            err = self.library.preload(links.ctypes.data, links.nbytes)
+            if err:
+                raise OSError(err, os.strerror(err))
+        links.flags.writeable = False
+        if minima is None:
+            minima = np.empty(self.tokens.size // 30, dtype=np.uint8)
+            self.library.build_minima(links.ctypes.data, self.tokens.size, self.threads, minima.ctypes.data)
+        if minima.nbytes != self.tokens.size // 30 or not minima.flags.c_contiguous:
+            raise ValueError("Invalid infgram block minima")
+        minima.flags.writeable = False
+        self._minima = minima
+        self._check_inverse(inverse)
+        if inverse is not None:
+            if isinstance(inverse, np.memmap):
+                self._check(self.library.preload(inverse.ctypes.data, inverse.nbytes))
+            inverse.flags.writeable = False
+        self._inverse = inverse
+        self._links = links
+
+    def build_directory(self):
+        """Build the sampled prefix search index once. Its storage belongs to this engine."""
+        if self._directory is None:
+            storage = np.empty(self.library.directory_bytes(self.tokens.size), dtype=np.uint8)
+            self._check(self.library.build_directory(
+                self.tokens.ctypes.data, self.table.ctypes.data, self.tokens.size, self.width,
+                self.threads, storage.ctypes.data))
+            self._directory = storage
+        return self._directory.nbytes
+
+    @property
+    def directory_ptr(self):
+        return None if self._directory is None else self._directory.ctypes.data
 
     def preload(self):
         """Fault in both read-only mappings, then verify their combined working set."""
@@ -78,7 +167,7 @@ class Infgram:
         return sum(arr.nbytes for arr in files)
 
     @classmethod
-    def from_env(cls):
+    def from_env(cls, *, match_info=False):
         if os.getenv("INFGRAM_EMB", "0") == "0":
             return None
         if os.environ["INFGRAM_EMB"] != "1":
@@ -86,7 +175,7 @@ class Infgram:
         return cls(os.getenv("INFGRAM_INDEX", "~/v5_fineweb_10b_gpt2"),
                    method_train=int(os.getenv("INFGRAM_METHOD_TRAIN", "5")),
                    method_eval=int(os.getenv("INFGRAM_METHOD_EVAL", "5")),
-                   threads=int(os.getenv("INFGRAM_THREADS", "24")))
+                   threads=int(os.getenv("INFGRAM_THREADS", "24")), match_info=match_info)
 
     def _prepare(self, inputs, cum_lengths, training):
         ids = np.ascontiguousarray(inputs, dtype=np.int32)
@@ -94,7 +183,7 @@ class Infgram:
         if (ids.ndim != 1 or bounds.ndim != 1 or len(bounds) < 2 or bounds[0] != 0
                 or bounds[-1] != len(ids) or np.any(bounds[1:] < bounds[:-1])):
             raise ValueError("Expected packed inputs and cumulative segment boundaries")
-        output = torch.empty((len(ids), self.support), dtype=torch.int32)
+        output = torch.empty((len(ids), self.columns), dtype=torch.int32, pin_memory=self.pin_memory)
         return ids, bounds, output, self.method_train if training else self.method_eval
 
     def _check(self, failed):
@@ -106,7 +195,7 @@ class Infgram:
         self._check(self.library.lookup(
             self.tokens.ctypes.data, self.table.ctypes.data, self.tokens.size, self.width,
             ids.ctypes.data, bounds.ctypes.data, len(bounds) - 1, method,
-            self.support, self.min_count, self.threads, output.data_ptr()))
+            self.support, self.min_count, self.threads, self.match_info, self.directory_ptr, self.links_ptr, self.minima_ptr, self.inverse_ptr, output.data_ptr()))
         return output
 
     def _segment(self, ids, output, method, begin, end):
@@ -114,10 +203,14 @@ class Infgram:
         self._check(self.library.lookup_segment(
             self.tokens.ctypes.data, self.table.ctypes.data, self.tokens.size, self.width,
             ids.ctypes.data + begin * ids.itemsize, end - begin, method, self.support, self.min_count,
-            output.data_ptr() + begin * self.support * output.element_size()))
+            self.match_info, self.directory_ptr, self.links_ptr, self.minima_ptr, self.inverse_ptr, output.data_ptr() + begin * self.columns * output.element_size()))
 
-    def submit(self, pool: ThreadPoolExecutor, inputs, cum_lengths, *, training):
+    def submit(self, pool: ThreadPoolExecutor | NativePool, inputs, cum_lengths, *, training):
         ids, bounds, output, method = self._prepare(inputs, cum_lengths, training)
+        if isinstance(pool, NativePool):
+            if pool.engine is not self:
+                raise ValueError("Infgram pool belongs to another index")
+            return pool.submit_batch(ids, bounds, output, method, not training)
         offsets = bounds.tolist()
         spans = [(a, b) for a, b in zip(offsets, offsets[1:]) if b > a]
         spans.sort(key=lambda span: span[0] - span[1])

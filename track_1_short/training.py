@@ -7,6 +7,7 @@ import torch
 from track_1_short.config import BLOCK_SIZE, VIRTUAL_SEQ_CAP
 from track_1_short.model.gpt import ForwardScheduleConfig
 from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
+from track_1_short.config import USE_HINTS
 from track_1_short.optim.anvil import RAIL_ENGAGE_STEP, RAIL_FAST_BETA, RAIL_FAST_WEIGHT, AnvilAndAdam, AnvilBank
 from track_1_short.perf.row_prefetch import RowPrefetch
 from track_1_short.sampled_softmax import SampledLoss
@@ -83,6 +84,21 @@ class TrainingManager():
         # NCCL runs one stream in enqueue order and future.wait() is a stream wait, so scatter_order is
         # the comms schedule (record #360). The replicated params are all-reduced as one flat buffer ahead
         # of all of these (perf/replicated_adam.py); their entries here only name them.
+        hints = {}
+        if USE_HINTS:
+            # The read scales are small scalar tables. Give the much larger
+            # offset vectors and gates their own step sizes.
+            hints = {"hints.bias": 10.0, "hints.gain": 10.0, "hints.offset": 1.0, "hints.scale": 10.0,
+                     "hints.gate": 0.1, "hints.local_offset": 1.0}
+            for label, lr_mul in hints.items():
+                self.param_table[label] = dict(optim="adam", comms="replicated", adam_betas=(0.9, 0.99),
+                                               lr_mul=lr_mul, wd_mul=0.0)
+            for label in ("lm_head", "embed"):
+                self.param_table[label]["lr_mul"] = 1.22
+            self.param_table["qk_bank"].update(lr_mul=1.22, wd_mul=1.22)
+            for label in ("mudd_w1", "mudd_gate_w1"):
+                self.param_table[label]["lr_mul"] *= 2
+
         self.scatter_order = [
             "qk_bank", "vo_bank", "mlp_bank",
             "value_embeds",  # the row-sparse gradient exchanges of both tables (optim/anvil.py SparseUpdate)
@@ -99,7 +115,8 @@ class TrainingManager():
         #   mlp_bank gather
         # - the replicated params (one fused update at the first of them), then mlp_bank, the largest
         #   gather, last
-        self.work_order = [
+        self.scatter_order.extend(hints)
+        self.work_order = list(hints) + [
             "qk_bank", "vo_bank", "lm_head", "embed", "value_embeds",
             "scalars", "smear_gate", "ve_gate_bank", "mudd_b2", "mudd_gate_b2", "_mudd_gate_scale",
             "post_lambdas", "resid_lambdas", "mudd_w2", "mudd_w2g", "mudd_gate_w2", "mudd_w1", "mudd_gate_w1",
@@ -116,7 +133,7 @@ class TrainingManager():
             lr=0.023,
             momentum=0.95,      # Nesterov lookahead; get_rail_beta rewrites it every step
             beta2=0.9,          # lane-energy EMA decay for the equalizer
-            weight_decay=2.25,
+            weight_decay=3.15 if USE_HINTS else 2.25,
         )
 
         self.optimizer = AnvilAndAdam(

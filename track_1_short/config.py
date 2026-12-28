@@ -1,6 +1,6 @@
 """Run configuration: hyperparameters and the training-stage table.
 
-The run's own environment variables (DATA_PATH, NUM_SCHEDULED_ITERATIONS, TRAIN_SEED) are read here.
+The run's own environment variables (DATA_PATH, NUM_SCHEDULED_ITERATIONS, TRAIN_SEED, INFGRAM_RECIPE) are read here.
 The others: torchrun's RANK / LOCAL_RANK / WORLD_SIZE (distributed.py; train_gpt.py also reads
 LOCAL_RANK), PYTORCH_ALLOC_CONF (set by train_gpt.py), and CUDA_HOME (perf/kernels/cross_entropy.py,
 for the CE kernel's CUDA headers).
@@ -11,6 +11,17 @@ cap, 52 growth steps) is record #360's.
 import os
 import uuid
 from dataclasses import dataclass
+
+
+# The original and mean-embedding recipes keep the record dimensions and schedule.
+# The hint preset uses a smaller transformer and a constant batch, following
+# https://github.com/KellerJordan/modded-nanogpt/pull/367.
+INFGRAM_RECIPE = os.getenv("INFGRAM_RECIPE", "mean")
+if INFGRAM_RECIPE not in ("mean", "hints"):
+    raise ValueError("INFGRAM_RECIPE must be 'mean' or 'hints'")
+USE_HINTS = INFGRAM_RECIPE == "hints"
+MODEL_DIM = 512 if USE_HINTS else 768
+
 
 @dataclass(slots=True)
 class Hyperparameters:
@@ -23,8 +34,8 @@ class Hyperparameters:
     val_batch_size: int = 4 * 64 * 1024 * 8
     # schedule: the base step count of the main stages (SCHEDULE_GROWTH_STEPS are added on top), then
     # the extension stage. The override is for step-count sweeps (record #360's KX_STEPS).
-    num_scheduled_iterations: int = int(os.environ.get("NUM_SCHEDULED_ITERATIONS", "1122"))
-    num_extension_iterations: int = 20
+    num_scheduled_iterations: int = int(os.environ.get("NUM_SCHEDULED_ITERATIONS", "580" if USE_HINTS else "1122"))
+    num_extension_iterations: int = 10 if USE_HINTS else 20
     # evaluation and logging
     run_id: str = f"{uuid.uuid4()}"
     # Every how many steps to evaluate val loss; 0 = only at the end (record #360: each intermediate
@@ -56,7 +67,7 @@ STAGE_DURATIONS = [d / sum(STAGE_DURATIONS) for d in STAGE_DURATIONS]
 TAPER_DURATION = 0.06
 # Record #360 grew its run by 52 steps without re-deriving the fractions: the extra steps all go to
 # the batch-24 stage (index 2), which keeps every later boundary's Adam-step (odd/even) parity.
-SCHEDULE_GROWTH_STEPS = 52
+SCHEDULE_GROWTH_STEPS = 0 if USE_HINTS else 52
 SCHEDULE_GROWTH_STAGE = 2
 # Attention window sizes are counted in blocks of this many tokens (record #360).
 BLOCK_SIZE = 128
@@ -65,7 +76,7 @@ BLOCK_SIZE = 128
 VIRTUAL_SEQ_CAP = 2560
 TAPER_BATCH_UNITS = 20
 # The lr decays linearly to its floor over the last LR_COOLDOWN_FRAC of the main stages (record #360).
-LR_COOLDOWN_FRAC = 0.80
+LR_COOLDOWN_FRAC = 0.5 if USE_HINTS else 0.80
 # embed unties from lm_head at the start of this stage, the extension stage (record #360).
 SPLIT_EMBED_STAGE = 4
 # The final validation extends the long attention window to this many blocks (record #360).
@@ -87,5 +98,10 @@ TRAINING_STAGES = [
     TrainingStage(train_max_seq_len=3072, batch_size=8 * 2048 * 8, window_sizes=(6, 13), lr_mul=1.0,  # lr_mul is not used (lr sits at the floor)
                   mtp_weights_start=[1.0], mtp_weights_end=[1.0], prefix_weights=(0.0,)),
 ]
+if USE_HINTS:
+    for stage in TRAINING_STAGES:
+        stage.batch_size = 8 * 2048 * 8
+        stage.lr_mul = 1.0
+
 assert VIRTUAL_SEQ_CAP % BLOCK_SIZE == 0
 assert any(s.train_max_seq_len > VIRTUAL_SEQ_CAP for s in TRAINING_STAGES), "VIRTUAL_SEQ_CAP would be inert"

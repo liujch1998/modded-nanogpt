@@ -24,23 +24,24 @@ from dataclasses import dataclass, field
 import torch
 import torch.distributed as dist
 
+from track_1_short.config import USE_HINTS
 from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
 from track_1_short.perf.kernels.lerp import lerp_upcast_
 
-TAIL_EMA_WINDOW = 298
+TAIL_EMA_WINDOW = 134 if USE_HINTS else 298
 TAIL_EMA_BLEND = 0.65
 
-TAIL_AVG_WINDOW = 250
+TAIL_AVG_WINDOW = 113 if USE_HINTS else 250
 TAIL_AVG_PERIOD = 4
-TAIL_AVG_RATE = 4.0 / 53.0  # record #360's tuned lerp rate per tick (it is not derived from the window)
+TAIL_AVG_RATE = 4.0 / 53.0 * (1194 / 540) if USE_HINTS else 4.0 / 53.0  # record #360's tuned lerp rate per tick (it is not derived from the window)
 
-VALUE_EMBED_AVG_WINDOW = 250
+VALUE_EMBED_AVG_WINDOW = TAIL_AVG_WINDOW
 # For short runs, the last 250 steps can include period-2 updates. Choose the
 # half-period rate so that two ticks retain the same history as one period-4 tick.
 VALUE_EMBED_AVG_RATE = TAIL_AVG_RATE
 VALUE_EMBED_AVG_RATE_PERIOD2 = 1.0 - math.sqrt(1.0 - VALUE_EMBED_AVG_RATE)
 
-BANK_BLEND_WINDOW = 298
+BANK_BLEND_WINDOW = TAIL_EMA_WINDOW
 BANK_BLEND_PERIOD = 4  # ticks every 4th step (record #360)
 # The per-step EMA timescale of the window, at 1/BANK_BLEND_PERIOD of the ticks.
 BANK_BLEND_RATE = 2.0 / (BANK_BLEND_WINDOW // BANK_BLEND_PERIOD + 1)

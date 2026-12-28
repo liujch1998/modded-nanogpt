@@ -44,6 +44,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from track_1_short.config import MODEL_DIM, USE_HINTS
 from track_1_short.perf.kernels.ngram_adam import adam_rows_, bring_rows_current, claim_rows
 from track_1_short.perf.kernels.row_scatter import scatter_add_rows
 from track_1_short.sharded_rows import RowOwners, RowPull, all_to_all_rows
@@ -51,7 +52,7 @@ from track_1_short.sharded_rows import RowOwners, RowPull, all_to_all_rows
 # 224x the 377,280-row bigram table of earlier records. Rows [0, V/2) are the bigram channel,
 # [V/2, V) the trigram channel. Divisible by 8 (the shard) and < 2**31 (row ids are int32).
 NGRAM_VOCAB_SIZE = 84_602_880
-NGRAM_DIM = 768
+NGRAM_DIM = MODEL_DIM
 # The shared +-1 sign pool. A power of two, so `& (rows - 1)` is the non-negative remainder of the
 # wrapped int32 hash (values ~500-15000 gave similar results in the bigram record).
 NGRAM_SIGN_POOL_ROWS = 8192
@@ -69,13 +70,13 @@ TRIGRAM_SIGN_MULS = (58699, 39779, 26801)   # x[t], x[t-1], x[t-2]
 
 # Adam for the table (record #360). lr and weight decay are Adam's scheduled base values times these
 # multipliers; beta1 is 0 for the whole run.
-NGRAM_LR_MUL = 70.0
+NGRAM_LR_MUL = 49.0 if USE_HINTS else 70.0
 NGRAM_WD_MUL = 5.0
 NGRAM_ADAM_BETA2 = 0.95
 # From this step the table updates every 4th step instead of every 2nd (record #360). One event then
 # stands for two: beta2 is squared, so the second moment decays at the same rate per step, and the
 # weight-decay multiplier doubles.
-NGRAM_ADAM_PERIOD4_START = 336
+NGRAM_ADAM_PERIOD4_START = 152 if USE_HINTS else 336
 NGRAM_WD_MUL_PERIOD4 = 10.0
 # The longest cycle, in steps: the cache holds one cycle's rows (two per token per step).
 MAX_CYCLE_STEPS = 4

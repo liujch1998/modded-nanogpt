@@ -18,7 +18,7 @@ code = read_source(sys.argv[0])
 
 import copy
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import gc
 import time
 
@@ -35,12 +35,16 @@ from torch import nn
 from track_1_short.canonical_mask import BackgroundCanonicalMask
 from track_1_short.config import (
     LR_COOLDOWN_FRAC,
+    MODEL_DIM,
+    USE_HINTS,
     SPLIT_EMBED_STAGE,
     TRAINING_STAGES,
     WS_POST_YARN_EXT,
     Hyperparameters,
 )
-from track_1_short.infgram import Infgram
+from track_1_short.infgram import Infgram, NativePool
+from track_1_short.infgram_links import LinkBuilder
+from track_1_short.perf.infgram_prefetch import InfgramTransfers
 from track_1_short.data import ScheduledBatches, cu_seqlens_rows, distributed_data_generator
 from track_1_short.distributed import setup_distributed
 from track_1_short.model.gpt import ATTN_BANK_ORDER, FP8_EXACT_SCALE_CALLS, GPT
@@ -117,7 +121,9 @@ def train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, bat
 
 
 def main():
-    infgram = Infgram.from_env()
+    infgram = Infgram.from_env(match_info=USE_HINTS)
+    if USE_HINTS and infgram is None:
+        raise ValueError("INFGRAM_RECIPE=hints requires INFGRAM_EMB=1")
     prefetch = os.getenv("INFGRAM_PREFETCH", "1")
     if infgram is not None and prefetch not in ("0", "1"):
         raise ValueError("Set INFGRAM_PREFETCH to 0 or 1")
@@ -125,11 +131,11 @@ def main():
     # bounds the lookahead and handles nonconsecutive warmup steps.
     pool = (ThreadPoolExecutor(max_workers=infgram.threads, thread_name_prefix="infgram")
             if infgram is not None and prefetch == "1" else nullcontext())
-    with pool as infgram_pool:
-        run(infgram, infgram_pool)
+    with pool as infgram_pool, ExitStack() as cleanup:
+        run(infgram, infgram_pool, cleanup)
 
 
-def run(infgram, infgram_pool):
+def run(infgram, infgram_pool, cleanup):
     args = Hyperparameters()
     env = setup_distributed()
     if args.train_seed is not None:
@@ -143,15 +149,21 @@ def run(infgram, infgram_pool):
     batch_tokens = [s.batch_size // env.world_size for s in TRAINING_STAGES] + [val_tokens_per_rank]
     batch_staging = PinnedBatchStaging(max(batch_tokens), max(map(cu_seqlens_rows, batch_tokens)), env.device)
 
+    transfers = None
+    if infgram_pool is not None:
+        infgram.pin_memory = True
+
     def train_loader():
         return distributed_data_generator(
             args.train_files, TRAINING_STAGES[0].batch_size, TRAINING_STAGES[0].train_max_seq_len, batch_staging,
-            infgram=infgram, infgram_pool=infgram_pool,
+            infgram=infgram, infgram_pool=infgram_pool, transfers=transfers,
         )
 
-    def val_loader():
-        return distributed_data_generator(args.val_files, args.val_batch_size, -1, batch_staging, align_to_bos=False,
-                                          infgram=infgram, training=False, infgram_pool=infgram_pool)
+    def val_loader(staging=batch_staging, pool=None):
+        if pool is None:
+            pool = infgram_pool
+        return distributed_data_generator(args.val_files, args.val_batch_size, -1, staging, align_to_bos=False,
+                                          infgram=infgram, training=False, infgram_pool=pool)
 
     training_schedule = TrainingSchedule(
         TRAINING_STAGES, args.num_scheduled_iterations, args.num_extension_iterations, device=env.device,
@@ -160,10 +172,11 @@ def run(infgram, infgram_pool):
 
     print0, flush_log = start_run_log(env.master_process, args.run_id)
     log_environment(print0, code)
+    link_builder = None
     if infgram is not None:
         print0(f"Infgram embeddings: {infgram.path}, train={infgram.method_train}, eval={infgram.method_eval}, "
                f"support={infgram.support}, min_count={infgram.min_count}, threads={infgram.threads}, "
-               f"prefetch={infgram_pool is not None}", console=True)
+               f"prefetch={infgram_pool is not None}, recipe={'hints' if USE_HINTS else 'mean'}", console=True)
         # Warm the shared file cache once, then populate each other rank's page tables.
         started = time.perf_counter()
         print0("Preloading infgram tokenized and table into RAM", console=True)
@@ -173,8 +186,15 @@ def run(infgram, infgram_pool):
         if not env.master_process:
             index_bytes = infgram.preload()
         dist.barrier()
+        if USE_HINTS:
+            directory_bytes = infgram.build_directory()
+            dist.barrier()
+            print0(f"Infgram prefix directory {directory_bytes / 2**20:.1f} MiB per rank", console=True)
         print0(f"Infgram preload verified on {env.world_size} ranks: {index_bytes / 2**30:.2f} GiB "
                f"resident in {time.perf_counter() - started:.2f}s", console=True)
+        if USE_HINTS:
+            link_builder = LinkBuilder(infgram, env.rank, env.world_size)
+            cleanup.callback(link_builder.close)
     flush_log()
 
     ########################################
@@ -183,9 +203,9 @@ def run(infgram, infgram_pool):
     model: nn.Module = GPT(
         vocab_size=50257,
         num_layers=11,
-        num_heads=6,
+        num_heads=MODEL_DIM // 128,
         head_dim=128,
-        model_dim=768,
+        model_dim=MODEL_DIM,
         max_seq_len=val_tokens_per_rank,
         ngram_dim=NGRAM_DIM,
         world_size=env.world_size,
@@ -195,7 +215,9 @@ def run(infgram, infgram_pool):
     print0(
         f"attention heads={model.num_heads} (qk, v) head widths by layer, in bank order={attn_widths} "
         f"seed={'random' if args.train_seed is None else args.train_seed} "
-        f"steps={training_schedule.total_steps} stage boundaries={training_schedule.boundaries}"
+        f"steps={training_schedule.total_steps} stage boundaries={training_schedule.boundaries} "
+        f"tokens per step={[stage.batch_size for stage in TRAINING_STAGES]}",
+        console=infgram is not None,
     )
     model.cast_matrix_weights_bf16()
     for param in model.parameters():
@@ -317,6 +339,23 @@ def run(infgram, infgram_pool):
     ########################################
     #        Training and validation       #
     ########################################
+    if link_builder is not None:
+        started = time.perf_counter()
+        elapsed = link_builder.publish()
+        dist.barrier()
+        print0(f"Infgram links {link_builder.nbytes / 2**30:.2f} GiB shared, rank 0 build {elapsed:.2f}s "
+               f"during warmup, join and map {time.perf_counter() - started:.2f}s", console=True)
+    # Start independent CUDA work only after all graph captures are sealed.
+    if infgram_pool is not None:
+        if USE_HINTS:
+            # The warmup executor is done. From here the native queue has
+            # exclusive use of this rank's lookup threads and both readers.
+            infgram_pool.shutdown()
+            infgram_pool = cleanup.enter_context(NativePool(infgram))
+        transfers = InfgramTransfers(env.device, infgram_pool, infgram.threads)
+        cleanup.callback(transfers.close)
+    assert args.val_tokens % args.val_batch_size == 0
+    val_steps = args.val_tokens // args.val_batch_size
     batches = ScheduledBatches(train_loader(), training_schedule, steps=range(training_schedule.total_steps))
     row_prefetch = RowPrefetch(ngram_table, value_embed_pull, batches, range(training_schedule.total_steps),
                                is_update_step, prefetch_staging)
@@ -325,7 +364,8 @@ def run(infgram, infgram_pool):
     # process while we train, and model.canon_mask stays all-zero == no masking until then, which
     # is what the intermediate validations run with. Only the buffer is allocated here; the build
     # is started below the clock, so its whole cost -- not just its use -- lands in the timed region.
-    canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=env.master_process, print0=print0)
+    pack_mask = infgram.library.pack_canonical_mask if USE_HINTS else None
+    canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=env.master_process, print0=print0, pack=pack_mask)
 
     # No cyclic GC inside the timed loop: a multi-ms generation-2 pause on one rank stalls every rank at
     # the next collective. What survives until now is frozen out of all future scans; the garbage the
@@ -339,9 +379,13 @@ def run(infgram, infgram_pool):
     uncompiled_model.limit_yarn_rebuild(max_step_tokens)
 
     training_time_ms = 0
+    # Keep uneven reset times across ranks out of the timed comparison.
+    # No batch has been read by the new loaders at this point.
+    if infgram is not None:
+        dist.barrier()
     # start the clock
     torch.cuda.synchronize()
-    t0 = time.perf_counter()
+    t0 = timer_start = time.perf_counter()
     canon_mask_builder.start()
     # Prefix-token table build, inside the timed region. The tokenizer was loaded at import
     # (get_encoding is cached in tiktoken's registry), so this pays only the table construction,
@@ -351,6 +395,11 @@ def run(infgram, infgram_pool):
     dist.all_reduce(model.prefix_table, op=dist.ReduceOp.MAX)
     # The candidate build maps prefix targets on the host.
     sampled_softmax.set_prefix_table(model.prefix_table.cpu().numpy())
+    # Only input-dependent work can overlap training. All retrieval and data
+    # transfer still runs under the timer, and model-dependent row pulls stay last.
+    val_future = None
+    if transfers is not None and args.val_loss_every == 0:
+        val_future = transfers.prefetch_validation(val_loader, val_steps)
     # begin training
     for step in range(training_schedule.total_steps + 1):
         last_step = (step == training_schedule.total_steps)
@@ -380,11 +429,13 @@ def run(infgram, infgram_pool):
             # On the clock (record #360): the table has no replica, so reading the val batches and pulling
             # their n-gram rows is part of the run's cost. The cache holds one batch, so the untimed loop
             # below lands each batch's rows again (same routes, no new exchange) right before its forward.
-            assert args.val_tokens % args.val_batch_size == 0
-            val_steps = args.val_tokens // args.val_batch_size
-            val_loader_iter = val_loader()
-            val_batches = [next(val_loader_iter) for _ in range(val_steps)]
-            del val_loader_iter
+            if val_future is not None:
+                val_batches = [batch.stage(batch_staging) for batch in val_future.result()]
+                val_future = None
+            else:
+                val_loader_iter = val_loader()
+                val_batches = [next(val_loader_iter) for _ in range(val_steps)]
+                del val_loader_iter
             val_pulls = ngram_table.eval_pulls([batch.ngram_ids for batch in val_batches])
             for pull in val_pulls:
                 ngram_table.land(pull)
@@ -404,7 +455,11 @@ def run(infgram, infgram_pool):
             val_loss /= val_steps
             del val_batches, val_pulls
             dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
-            print0(f"step:{step}/{training_schedule.total_steps} val_loss:{val_loss:.4f} train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms/max(step, 1):.2f}ms", console=True)
+            digits = 7 if infgram is not None else 4
+            print0(f"step:{step}/{training_schedule.total_steps} val_loss:{val_loss:.{digits}f} train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms/max(step, 1):.2f}ms", console=True)
+            if infgram is not None:
+                elapsed = time.perf_counter() - timer_start
+                print0(f"Elapsed from training start through validation loss: {elapsed:.4f}s", console=True)
             # The clock is stopped: flush the log and collect the loop's garbage here.
             flush_log()
             gc.collect()

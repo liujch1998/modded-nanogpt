@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 from track_1_short import data
-from track_1_short.infgram import Infgram
+from track_1_short.infgram import Infgram, NativePool
 
 
 class InfgramTests(unittest.TestCase):
@@ -26,6 +26,199 @@ class InfgramTests(unittest.TestCase):
         ranks = sorted(range(0, len(data), 2), key=lambda i: data[i:])
         (self.path / "tokenized").write_bytes(data)
         (self.path / "table").write_bytes(b"".join(i.to_bytes(5, "little") for i in ranks))
+
+    def test_shared_links(self):
+        from track_1_short.infgram_links import LinkBuilder
+        engine = Infgram(self.path, threads=3, match_info=True)
+        tokens = [1, 2, 4, 2, 3, 4, 2, 4, 1, 2]
+        bounds = [0, 2, 4, 4, 10]
+        reference = engine(tokens, bounds, training=True)
+        builder = LinkBuilder(engine, 0, 1)
+        self.addCleanup(builder.close)
+        builder.publish()
+        self.assertFalse(engine._links.flags.writeable)
+        self.assertEqual(engine._links.size, 3 * len(engine.tokens))
+        torch.testing.assert_close(engine(tokens, bounds, training=True), reference)
+        with ThreadPoolExecutor(1) as pool:
+            torch.testing.assert_close(engine.submit(pool, tokens, bounds, training=True).result(), reference)
+        with NativePool(engine) as pool:
+            torch.testing.assert_close(engine.submit(pool, tokens, bounds, training=True).result(), reference)
+
+    def test_incremental_unique_matches_and_fallback(self):
+        # Unique, continuing suffixes, including low/high byte ordering,
+        # a repeated phrase and a disagreement in the middle of a block.
+        from track_1_short.infgram_links import LinkBuilder
+        rng = np.random.default_rng(153)
+        doc = rng.integers(0, 1000, size=130, dtype="<u2")
+        a = np.concatenate([[65535], doc, doc[:48], doc[::-1], doc[::2], [65535]]).astype("<u2")
+        raw = a.tobytes()
+        ranks = sorted(range(0, len(raw), 2), key=lambda i: raw[i:])
+        (self.path / "tokenized").write_bytes(raw)
+        (self.path / "table").write_bytes(b"".join(i.to_bytes(5, "little") for i in ranks))
+        engine = Infgram(self.path, match_info=True, threads=2)
+        seq = doc[::-1].astype(np.int32)
+        baseline = engine(seq, [0, len(seq)], training=False)
+        edited = seq.copy()
+        edited[33] = 50111
+        expected = engine(edited, [0, len(seq)], training=False)
+        self.assertTrue(torch.equal(baseline[:33], expected[:33]))
+        engine.build_directory()
+        builder = LinkBuilder(engine, 0, 1)
+        self.addCleanup(builder.close)
+        builder.publish()
+        self.assertFalse(engine._inverse.flags.writeable)
+        with NativePool(engine) as pool:
+            for x, reference in [(seq, baseline), (edited, expected)]:
+                result = engine.submit(pool, x, [0, len(x)], training=True).result()
+                torch.testing.assert_close(result, reference)
+        # Out-of-range suggestions must resume normal suffix search.
+        wrong = np.full(len(a), 2**32 - 1, dtype=np.uint32)
+        engine.use_links(engine._links, engine._minima, wrong)
+        torch.testing.assert_close(engine(seq, [0, len(seq)], training=True), baseline)
+
+    def test_handles_equal_capped_links(self):
+        tokens = np.array([65535] + [2] * 165 + [1, 2, 3, 4, 5], dtype="<u2")
+        src = tokens.tobytes()
+        (self.path / "tokenized").write_bytes(src)
+        ranks = sorted(range(0, len(src), 2), key=lambda x: src[x:])
+        (self.path / "table").write_bytes(b"".join(x.to_bytes(5, "little") for x in ranks))
+        engine = Infgram(self.path, threads=2, match_info=True)
+        engine.build_directory()
+        data = [2] * 180
+        expected = engine(data, [0, 180], training=True)
+        links = np.empty(3 * tokens.size, dtype=np.uint8)
+        engine.build_links(links, 0, 70)
+        engine.build_links(links, 70, tokens.size)
+        self.assertEqual(max(links[2::3]), 64)
+        engine.use_links(links)
+        torch.testing.assert_close(engine(data, [0, 180], training=True), expected)
+
+    def test_invalid_link_inputs(self):
+        table = (self.path / "table").read_bytes()
+        (self.path / "table").write_bytes(table[5:10] + table[:5] + table[10:])
+        engine = Infgram(self.path, threads=2)
+        links = np.empty(3 * engine.tokens.size, dtype=np.uint8)
+        with self.assertRaises(ValueError):
+            engine.build_links(links[1:], 0, engine.tokens.size)
+        with self.assertRaises(ValueError):
+            engine.use_links(links[::2])
+        with self.assertRaisesRegex(ValueError, "sorted"):
+            engine.build_links(links, 0, engine.tokens.size)
+
+    def test_more_than_twenty_distinct_continuations(self):
+        # Exactly one long match with continuation 200. All 32 two-token
+        # matches remaining after method 5 must occur in the expanded sample.
+        examples = [[65535, 200, 2, 1, 7]]
+        examples.extend([65535, 201 + t, 2, 1, 8 + t] for t in range(32))
+        raw = np.asarray(examples, dtype="<u2").tobytes()
+        ranks = sorted(range(0, len(raw), 2), key=lambda p: raw[p:])
+        (self.path / "tokenized").write_bytes(raw)
+        (self.path / "table").write_bytes(b"".join(p.to_bytes(5, "little") for p in ranks))
+        engine = Infgram(self.path, match_info=True, threads=2)
+        x = [7, 1, 2, 7, 1, 2]
+        y = engine(x, [0, 3, 6], training=True)
+        self.assertTrue(torch.equal(y[:3], y[3:]))
+        main = set(y[2, :20].tolist())
+        self.assertEqual(len(main), 20)
+        self.assertNotIn(200, main)
+        self.assertEqual(y[2, 20], 2 * 33 + 32)
+        extra = [v for v in y[2, 28:156].tolist() if v >= 0]
+        self.assertEqual(len(extra), 32)
+        self.assertEqual({v & 65535 for v in extra}, set(range(201, 233)))
+        for v in extra:
+            # Same-order class, length 2, 24-47 alternatives, one vote.
+            self.assertEqual(v >> 16, ((24 + 2) * 8 + 3) * 64 + int((v & 65535) in main))
+        links = np.empty(engine.tokens.size * 3, dtype=np.uint8)
+        engine.build_links(links, 0, engine.tokens.size)
+        engine.use_links(links)
+        with NativePool(engine) as workers:
+            torch.testing.assert_close(engine.submit(workers, x, [0, 3, 6], training=False).result(), y)
+
+    def test_neighbors_exclude_primary_interval(self):
+        # For 7,1,2 the unique 3-token match would suggest 101. Method 5
+        # drops it and samples only 102. Three 1-token matches remain.
+        raw = np.asarray([65535, 101, 2, 1, 7, 65535, 102, 2, 1, 9, 65535, 103, 2, 4,
+                          65535, 103, 2, 5, 65535, 104, 2, 6], dtype="<u2").tobytes()
+        ranks = sorted(range(0, len(raw), 2), key=lambda p: raw[p:])
+        (self.path / "tokenized").write_bytes(raw)
+        (self.path / "table").write_bytes(b"".join(p.to_bytes(5, "little") for p in ranks))
+        engine = Infgram(self.path, match_info=True, threads=2)
+        x = [7, 1, 2, 7, 1, 2]
+        y = engine(x, [0, 3, 6], training=True)
+        self.assertEqual(y.shape, (6, 220))
+        self.assertTrue(torch.equal(y[:3], y[3:]))
+        self.assertEqual(y[2, :21].tolist(), [102] * 20 + [2 * 33 + 1])
+        packed = [v for v in y[2, 28:156].tolist() if v >= 0]
+        # Each token is stored once, with one or two votes in the key.
+        self.assertEqual(len(packed), 2)
+        self.assertEqual({v & 65535: v >> 16 for v in packed}, {103: 1538, 104: 1536})
+        self.assertTrue((y[2, 30:156] == -1).all())
+
+        links = np.empty(engine.tokens.size * 3, dtype=np.uint8)
+        engine.build_links(links, 0, engine.tokens.size)
+        engine.use_links(links)
+        with NativePool(engine) as workers:
+            torch.testing.assert_close(engine.submit(workers, x, [0, 3, 6], training=False).result(), y)
+
+
+    def test_recent_tokens_follow_only_the_current_segment_prefix(self):
+        engine = Infgram(self.path, match_info=True, threads=2)
+        x = [50256, 1, 2, 1, 4, 5, 2, 4]
+        result = engine(x, [0, 5, 8], training=True)
+        packed = result[:, 156:]
+        self.assertTrue((packed[0] == -1).all())
+        self.assertEqual((packed[3, :2] & 65535).tolist(), [1, 2])
+        # Token 1 appeared twice and is current. Token 2 appeared once,
+        # one position back. The tiny index assigns frequency bucket 0.
+        self.assertEqual((packed[3, :2] >> 16).tolist(), [8, 1])
+        self.assertEqual(packed[5, 0].item(), 5)
+        self.assertTrue((packed[5, 1:] == -1).all())
+        for end in range(1, 6):
+            prefix = engine(x[:end], [0, end], training=False)
+            torch.testing.assert_close(prefix, result[:end])
+        engine.build_directory()
+        with NativePool(engine) as workers:
+            actual = engine.submit(workers, x, [0, 5, 8], training=False).result()
+            torch.testing.assert_close(actual, result)
+
+    def test_native_queue(self):
+        # Concurrent train and validation submissions share a single segment
+        # pool. Accept repeated boundaries, dropped batches and repeated waits.
+        for threads in (1, 4):
+            engine = Infgram(self.path, method_eval=2, threads=threads, match_info=True)
+            engine.build_directory()
+            tokens = [1, 2, 3, 4, 2, 4, 2, 5]
+            bounds = [0, 3, 3, 5, 8, 8]
+            expected = [engine(tokens, bounds, training=train) for train in (False, True)]
+            with NativePool(engine, reserved=threads // 2, spare=threads) as pool:
+                def submit(i):
+                    return engine.submit(pool, tokens, bounds, training=bool(i % 2))
+
+                with ThreadPoolExecutor(2) as callers:
+                    handles = list(callers.map(submit, range(64)))
+                    for i, handle in reversed(list(enumerate(handles))):
+                        if i % 7:
+                            torch.testing.assert_close(handle.result(), expected[i % 2])
+                    for result in callers.map(lambda _: handles[0].result(), range(5)):
+                        torch.testing.assert_close(result, expected[0])
+                self.assertEqual(engine.submit(pool, [], [0, 0], training=False).result().numel(), 0)
+                with self.assertRaises(ValueError):
+                    Infgram(self.path).submit(pool, tokens, bounds, training=True)
+            for i in range(0, len(handles), 7):
+                torch.testing.assert_close(handles[i].result(), expected[i % 2])
+            with self.assertRaises(RuntimeError):
+                submit(0)
+
+    def test_native_worker_failure(self):
+        (self.path / "table").write_bytes(bytes([255]) * 40)
+        engine = Infgram(self.path, threads=2)
+        with NativePool(engine) as pool:
+            job = engine.submit(pool, [1, 2], [0, 2], training=True)
+            for _ in range(2):
+                with self.assertRaises(ValueError):
+                    job.result()
+        with self.assertRaises(ValueError):
+            NativePool(engine, reserved=3)
 
     def test_opt_in_and_defaults(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -194,7 +387,6 @@ class InfgramTests(unittest.TestCase):
         segments = [rng.choice(alphabet + [999], n).tolist() for n in (1, 7, 8, 9, 17)]
         segments.append(corpus[1:27].tolist()[::-1])
         bounds = np.cumsum([0, *map(len, segments), 0])
-        support = 7
 
         def reference(method, minimum):
             rows = []
@@ -209,11 +401,145 @@ class InfgramTests(unittest.TestCase):
                         hits = [i for i in hits if not raw.startswith(query[:size+2], 2*i)]
                     n = len(hits)
                     picked = [hits[(n*k + n//2)//support] for k in range(support)]
-                    rows.append([50256 if not i or corpus[i-1] == 65535 else int(corpus[i-1]) for i in picked])
+                    pred = [50256 if not i or corpus[i-1] == 65535 else int(corpus[i-1]) for i in picked]
+                    rows.append(pred + [min(size // 2, 64) * 33 + min(n, 32)])
             return torch.tensor(rows, dtype=torch.int32)
 
-        for minimum in (1, 2, 4, len(corpus)):
-            engine = Infgram(self.path, method_eval=2, min_count=minimum, support=support, threads=2)
-            for method in (2, 5):
-                actual = engine(sum(segments, []), bounds, training=method == 5)
-                self.assertTrue(torch.equal(actual, reference(method, minimum)), (minimum, method))
+        for support in (7, 20):
+            for minimum in (1, 2, 4, len(corpus)):
+                engine = Infgram(self.path, method_eval=2, min_count=minimum, support=support, threads=2)
+                for method in (2, 5):
+                    actual = engine(sum(segments, []), bounds, training=method == 5)
+                    expected = reference(method, minimum)
+                    self.assertTrue(torch.equal(actual, expected[:, :support]), (minimum, method))
+                    extra = Infgram(self.path, method_eval=2, min_count=minimum, support=support,
+                                    threads=2, match_info=True)
+                    self.assertTrue(torch.equal(extra(sum(segments, []), bounds, training=method == 5)[:, :support + 1], expected))
+                    with ThreadPoolExecutor(2) as pool:
+                        pending = extra.submit(pool, sum(segments, []), bounds, training=method == 5)
+                        self.assertTrue(torch.equal(pending.result()[:, :support + 1], expected))
+
+    def test_repeats_do_not_cross_segment_boundaries_or_read_a_future_token(self):
+        engine = Infgram(self.path, match_info=True)
+        ids = [1, 2, 3, 1, 2, 4, 1, 2, 2, 5]
+        full = engine(ids, [0, len(ids)], training=True)
+        self.assertEqual(full[7, 21:28].tolist(), [4, 3, 0, 0, 2, 2, 3])
+        # The very next token is another 2. Overlapping occurrences are legal.
+        self.assertEqual(full[8, 21:28].tolist(), [2, 4, 3, 0, 1, 3, 1])
+        for n in range(1, len(ids)):
+            prefix = engine(ids[:n], [0, n], training=False)
+            self.assertTrue(torch.equal(prefix, full[:n]))
+        separate = engine(ids, [0, 6, len(ids)], training=True)
+        self.assertTrue(torch.equal(separate[6:], engine(ids[6:], [0, 4], training=False)))
+        self.assertFalse(separate[7, 21:28].any())
+
+    def test_directory_preserves_boundaries_and_is_per_index(self):
+        # Exercise partial and full blocks, short suffixes ending in zero,
+        # many equal 16-byte keys, and queries beyond both ends of the table.
+        rng = np.random.default_rng(33)
+        alphabet = [0, 1, 255, 256, 257, 42000]
+        examples = []
+        for size in (2048, 2603):
+            path = self.path / str(size)
+            path.mkdir()
+            tokens = np.concatenate(([65535], rng.choice(alphabet, size - 1131),
+                                     np.tile([0, 1], 560), np.zeros(10))).astype("<u2")
+            raw = tokens.tobytes()
+            ranks = sorted(range(size), key=lambda i: raw[2 * i:])
+            (path / "tokenized").write_bytes(raw)
+            (path / "table").write_bytes(b"".join((2*i).to_bytes(5, "little") for i in ranks))
+            pieces = [[0] * 58, [50256] * 27, [0, 1] * 55, tokens[1:115].tolist()[::-1],
+                      rng.choice(alphabet + [50256], 91).tolist()]
+            seq = sum(pieces, [])
+            bounds = np.cumsum([0, *map(len, pieces)])
+            engine = Infgram(path, method_eval=2, threads=2, match_info=True)
+            expected = [engine(seq, bounds, training=train) for train in (False, True)]
+            self.assertGreater(engine.build_directory(), 0)
+            old_storage = engine._directory
+            engine.build_directory()
+            self.assertIs(old_storage, engine._directory)
+            examples.append((engine, seq, bounds, expected))
+
+        with ThreadPoolExecutor(2) as workers:
+            for engine, seq, bounds, expected in examples:
+                for train in (False, True):
+                    direct = engine(seq, bounds, training=train)
+                    queued = engine.submit(workers, seq, bounds, training=train).result()
+                    self.assertTrue(torch.equal(direct, expected[train]))
+                    self.assertTrue(torch.equal(queued, expected[train]))
+                    # Changing later tokens cannot change earlier hints.
+                    changed = seq[:16] + [32] * (len(seq) - 16)
+                    other = engine(changed, bounds, training=train)
+                    self.assertTrue(torch.equal(direct[:16], other[:16]))
+
+    def test_mapped_shard_header_and_truncation(self):
+        file = self.path / "shard.bin"
+        tokens = np.asarray([50256, 1, 256, 257, 2, 50256, 7], dtype="<u2")
+        header = np.zeros(256, dtype="<i4")
+        header[:3] = (20240520, 1, len(tokens))
+        file.write_bytes(header.tobytes() + tokens.tobytes())
+        with patch.object(data, "USE_HINTS", True):
+            np.testing.assert_array_equal(data._load_data_shard(file).numpy(), tokens)
+            file.write_bytes(header.tobytes() + tokens[:-1].tobytes())
+            with self.assertRaisesRegex(ValueError, "Truncated"):
+                data._load_data_shard(file)
+
+    def test_partial_document_scan_cannot_truncate_a_batch(self):
+        release, waiting = Event(), Event()
+
+        def slow_scan(shard):
+            release.wait(5)
+            shard._full_idx = np.arange(0, 10, 2)
+            shard._ready.set()
+
+        tokens = torch.tensor([50256, 1] * 5, dtype=torch.uint16)
+        with patch.object(data.Shard, "_scan", slow_scan):
+            shard = data.Shard(tokens)
+        shard.bos_idx = shard.bos_idx[:2]
+        original_wait = shard._ready.wait
+
+        def notify():
+            waiting.set()
+            return original_wait(5)
+
+        with patch.object(shard._ready, "wait", side_effect=notify), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(shard.next_batch, 5, 10)
+            try:
+                self.assertTrue(waiting.wait(2))
+                self.assertFalse(future.done())
+            finally:
+                release.set()
+            self.assertEqual(future.result(3), ([[0, 2, 4]], [[2, 4, 6]]))
+
+    def test_background_read_error_is_propagated(self):
+        with patch.object(data, "_load_data_shard", side_effect=ValueError("truncated test file")):
+            get_shard = data.Shard.load_async(self.path / "missing")
+            with self.assertRaisesRegex(ValueError, "truncated test file"):
+                get_shard()
+
+    def test_direct_packing_matches_canonical_mask(self):
+        from track_1_short.canonical_mask import build_canonical_mask
+        # All byte values and several overlapping merge trajectories.
+        ranks = {bytes([i]): i for i in range(256)}
+        for piece in (b"aa", b"bb", b"aab", b"ab", b"ba", b" a", b" ab", b" aab", b"0a"):
+            ranks[piece] = len(ranks)
+        engine = Infgram(self.path)
+        expected = build_canonical_mask(272, ranks)
+        self.assertTrue(expected.any())
+        actual = build_canonical_mask(272, ranks, pack=engine.library.pack_canonical_mask)
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_very_long_queries_keep_reference_tie_order(self):
+        # Simulate a suffix array sorted by a bounded prefix. Two long
+        # suffixes stay in file order even though their next bytes are 2, 1.
+        prefix = list(range(100, 2699))
+        tokens = np.asarray([65535, 5, *prefix, 2, 65535, 7, *prefix, 1], dtype="<u2")
+        raw = tokens.tobytes()
+        ranks = sorted(range(0, len(raw), 2), key=lambda i: raw[i:i + 5120])
+        (self.path / "tokenized").write_bytes(raw)
+        (self.path / "table").write_bytes(b"".join(i.to_bytes(5, "little") for i in ranks))
+        seq = [1, *prefix[::-1]]
+        engine = Infgram(self.path, match_info=True)
+        engine.build_directory()
+        actual = engine(seq, [0, len(seq)], training=False)
+        self.assertEqual(actual[-1, :21].tolist(), [5] * 10 + [7] * 10 + [64 * 33 + 2])

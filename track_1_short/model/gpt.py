@@ -6,6 +6,10 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from track_1_short.config import MODEL_DIM, USE_HINTS
+from track_1_short.model.infgram_hints import InfgramHints
+from track_1_short.perf.kernels.infgram_bias import shift_logits
+from track_1_short.perf.kernels.infgram_mean import InfgramMean
 from track_1_short.model.attention import AttnArgs, CausalSelfAttention, Yarn
 from track_1_short.model.layers import CastedLinearT, next_multiple_of_n, norm
 from track_1_short.ngram_table import NGRAM_SIGN_POOL_ROWS
@@ -93,18 +97,18 @@ assert all(i < POST_GATE_LAYER for i in XSA_LAYERS), "the XSA strengths come fro
 # Layer 8 runs a second MLP in parallel, from MLP bank slot 11 (the slot that was sharding padding).
 PARALLEL_MLP_LAYER, PARALLEL_MLP_SLOT = 8, 11
 # The post-loop MUDD mix splits model_dim into this many channel groups, each with its own coefficient delta.
-MUDD_GROUPS = 12
+MUDD_GROUPS = MODEL_DIM // 64
 # MUDD coefficients at the start of the last layer (init_mudd lists them).
 LAST_LAYER_MUDD_COEFS = 14
 # MUDD gate lane widths (init_mudd_gate): one lane per head for the XSA strengths and the attention
 # gates, one lane per injection site for x0 / the n-gram embedding, one for the layer-6 skip.
-MUDD_GATE_HEAD_LANES = 6
+MUDD_GATE_HEAD_LANES = MODEL_DIM // 128
 MUDD_GATE_SCALE = 0.1  # the gates' output scale at init; biases are stored pre-divided by it
 # MLP bank: 12 slots of (c_fc, c_proj), 24 matrices for even sharding over 8 GPUs. Slot i is layer i's
 # MLP, slot 11 is PARALLEL_MLP_SLOT, slot 7 is dead (NO_MLP_LAYERS) but keeps the bank even.
 NUM_MLP_SLOTS = 12
 # MLP hidden size, cut from 4 * 768 = 3072 in record #360.
-MLP_HIDDEN_DIM = 2816
+MLP_HIDDEN_DIM = 1792 if USE_HINTS else 2816
 
 # Static FP8 scales of the attention projection's input (e4m3, saturates entries beyond |8|) and of
 # its incoming gradient, both from record #360.
@@ -189,6 +193,8 @@ class GPT(nn.Module):
         self.init_misc(model_dim, num_layers)
         self.init_mudd(num_layers, model_dim)
         self.init_mudd_gate(model_dim)
+
+        self.hints = InfgramHints(model_dim, self.vocab_size) if USE_HINTS else None
 
         # Auto-label parameters
         for name, param in self.named_parameters():
@@ -588,8 +594,16 @@ class GPT(nn.Module):
 
         # ---- Embeddings and input preparation ----
         x = self.embed(input_seq) # embed is synced from lm_head during tied phase by optimizer
+        hints = None
         if infgram_ids is not None:
-            x = x + self.embed(infgram_ids).mean(dim=-2)
+            if self.hints is None:
+                if infgram_ids.size(-1) == 20:
+                    x = x + InfgramMean.apply(self.embed.weight, infgram_ids)
+                else:
+                    x = x + self.embed(infgram_ids).mean(dim=-2)
+            else:
+                hints = self.hints(self.embed.weight, infgram_ids)
+                x = self.hints.inject(x, hints, 0)
 
         # Hashed n-gram embedding: each token's bigram row and trigram row, each times its own +-1 sign
         # row, summed. The sign trick compresses several n-grams into a shared row (details in
@@ -645,6 +659,9 @@ class GPT(nn.Module):
             if i == POST_GATE_LAYER:
                 post_gate = self.forward_mudd_gate(x, id=1, num_coef=self._mudd_gate_post_num_coef)
                 post_skip_gate = self.unpack_post_mudd_gate(post_gate, attn_gates, x0_gates, bigram_gates)
+
+            if i == 7 and hints is not None:
+                x = self.hints.inject(x, hints, 1)
 
             # process attn. skip on layer 6 @YouJiacheng
             if i == 6:
@@ -773,9 +790,14 @@ class GPT(nn.Module):
             mixed = mixed + (mu[k] + deltas[..., k, :]).unsqueeze(-1) * grouped(src)
         x = mixed.flatten(-2)
 
-        return self._loss(norm(x), input_seq, target_seq, mtp_weights, prefix_weight, schedule_cfg.sampled_loss)
+        cells = bias = None
+        if hints is not None:
+            x = self.hints.inject(x, hints, 2)
+            cells, bias = hints.cells, self.hints.bias
+        return self._loss(norm(x), input_seq, target_seq, mtp_weights, prefix_weight, schedule_cfg.sampled_loss,
+                          infgram_ids, cells, bias)
 
-    def _loss(self, x, input_seq, target_seq, mtp_weights, prefix_weight, sampled_loss):
+    def _loss(self, x, input_seq, target_seq, mtp_weights, prefix_weight, sampled_loss, hint_ids, cells, bias):
         """Per-token loss from the final normed hidden state.
 
         Training: fused softcapped CE over next-token + multi-token + prefix-token targets, normalized
@@ -791,14 +813,14 @@ class GPT(nn.Module):
             loss_per_token = SampledSoftcappedCrossEntropy.apply(
                 x.view(-1, x.size(-1)), mtp_weights, sampled_loss.target_pos[:n], sampled_loss.prefix_pos[:n],
                 prefix_weight, self.lm_head.weight, sampled_loss.rows, sampled_loss.rows_t, sampled_loss.vocab_pos,
-                self.lm_head.x_s, self.lm_head.w_s, self.lm_head.grad_s,
+                self.lm_head.x_s, self.lm_head.w_s, self.lm_head.grad_s, hint_ids, cells, bias,
             )
         elif self.training:
             prefix_target_seq = self.prefix_table[target_seq]
             loss_per_token = FusedSoftcappedCrossEntropy.apply(
                 x.view(-1, x.size(-1)), target_seq, mtp_weights, prefix_target_seq, prefix_weight,
                 self.lm_head.weight, self._lm_head_f8_col, self._lm_head_f8_row,
-                self.lm_head.x_s, self.lm_head.w_s, self.lm_head.grad_s,
+                self.lm_head.x_s, self.lm_head.w_s, self.lm_head.grad_s, hint_ids, cells, bias,
             )
         else:
             # Every step is row-local, so slabs of EVAL_CE_SLAB_ROWS rows give the same per-token losses
@@ -809,7 +831,10 @@ class GPT(nn.Module):
             for lo in range(0, x.size(0), EVAL_CE_SLAB_ROWS):
                 hi = min(lo + EVAL_CE_SLAB_ROWS, x.size(0))
                 # The softcap runs in bf16 and upcasts after, as record #360.
-                logits = (23 * torch.sigmoid((self.lm_head(x[lo:hi]) + 5) / 7.5)).float()
+                raw = self.lm_head(x[lo:hi])
+                if bias is not None:
+                    shift_logits(raw, hint_ids[lo:hi], cells[lo:hi], bias, None)
+                logits = (23 * torch.sigmoid((raw + 5) / 7.5)).float()
                 # Drop the tokens the tokenizer would never emit after input_seq. -60 is well below
                 # the 0..23 the softcap leaves, so a dropped token contributes nothing to the softmax.
                 dropped = (self.canon_mask[input_seq[lo:hi], :, None] >> shifts & 1).view(logits.shape).bool()

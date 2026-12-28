@@ -245,7 +245,10 @@ class StepGraphs:
     def _self_check(self, cs: CapturedStep):
         """Replay vs eager forward on the same buffers: catches a graph that baked an input's value or a
         stale address instead of reading the live tensor."""
-        replay, eager = cs.loss.item(), self._loss(cs).item()
+        # Run the hint model in the capture's grad mode to reuse the
+        # compiled training forward for this check. Never run its backward.
+        with torch.set_grad_enabled(cs.static.infgram_ids is not None):
+            replay, eager = cs.loss.item(), self._loss(cs).item()
         assert abs(replay - eager) <= max(SELF_CHECK_ABS, abs(eager) * SELF_CHECK_REL), \
             f"step graph {cs.key}: replay loss {replay} != eager {eager}"
 

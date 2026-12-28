@@ -18,6 +18,7 @@ def read_source(entry_script: str) -> str:
     Called first thing at startup so the log holds the code as it was at launch.
     """
     files = [Path(entry_script)] + sorted(PACKAGE_DIR.rglob("*.py")) + sorted(PACKAGE_DIR.rglob("*.cpp"))
+    files.extend(sorted(PACKAGE_DIR.rglob("*.h")))
     root = Path(entry_script).resolve().parent
     chunks = []
     for path in files:

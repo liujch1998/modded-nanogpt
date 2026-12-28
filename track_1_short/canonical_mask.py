@@ -49,7 +49,7 @@ def _ends_contraction(text: str) -> bool:
             return not before or _char_cls(before[-1]) in "LN"
     return False
 
-def build_canonical_mask(vocab_size: int, ranks: dict | None = None) -> np.ndarray:
+def build_canonical_mask(vocab_size: int, ranks: dict | None = None, pack=None) -> np.ndarray:
     """Bit-packed (vocab_size, vocab_size // 8) mask of non-canonical (prev, cur) pairs.
 
     Bit x of row p is set when the GPT-2 tokenizer would never emit token x directly after
@@ -119,6 +119,29 @@ def build_canonical_mask(vocab_size: int, ranks: dict | None = None) -> np.ndarr
         except UnicodeDecodeError:
             pass  # ends mid-character, so it cannot end in a contraction
 
+    if pack is not None:
+        # In the hint recipe the lookup library also packs the mask, avoiding
+        # the full temporary matrix. The tokenizer and merge logic are shared.
+        assert vocab_size % 8 == 0 and _SEAM_OK.shape == (5, 5)
+
+        def flatten(trajectories):
+            # The extension indexes the ordered triples by piece ID.
+            ptr = np.zeros(vocab_size + 1, dtype=np.int32)
+            spans = []
+            for tid in range(vocab_size):
+                if tid in tok:
+                    spans.extend((t, s, e) for s, e, t in trajectories.get(tok[tid], ()))
+                ptr[tid + 1] = len(spans)
+            return ptr, np.asarray(spans, dtype=np.int32)
+
+        pairs = np.full((vocab_size, 2), -1, dtype=np.int32)
+        for rank, (a, b) in rules.items():
+            pairs[rank] = ranks[a], ranks[b]
+        mask = np.empty((vocab_size, vocab_size // 8), dtype=np.uint8)
+        arrays = (pairs, *flatten(by_last), *flatten(by_first), start_cls, end_cls, closed, _SEAM_OK, mask)
+        pack(vocab_size, *(arr.ctypes.data for arr in arrays))
+        return mask
+
     mask = np.zeros((vocab_size, vocab_size), dtype=bool)
     for rank, (a, b) in rules.items():
         ps = np.array([p for s, e, p in by_last.get(a, ()) if s <= rank < e], dtype=np.intp)
@@ -137,7 +160,8 @@ class BackgroundCanonicalMask:
     only computes, writing the result into shared memory.
     """
 
-    def __init__(self, vocab_size: int, owner: bool, print0):
+    def __init__(self, vocab_size: int, owner: bool, print0, pack=None):
+        self.pack = pack
         self.vocab_size = vocab_size
         self.print0 = print0
         self.buf = self.ranks = self.pid = None
@@ -165,7 +189,7 @@ class BackgroundCanonicalMask:
         if self.pid == 0:
             code = 1
             try:
-                np.copyto(self.buf.numpy(), build_canonical_mask(self.vocab_size, self.ranks))
+                np.copyto(self.buf.numpy(), build_canonical_mask(self.vocab_size, self.ranks, self.pack))
                 code = 0
             except BaseException:
                 traceback.print_exc()
@@ -185,7 +209,7 @@ class BackgroundCanonicalMask:
         self.pid = None
         if reaped[1]:
             self.print0(f"WARNING: background canonical mask build failed ({reaped[1]}), building it inline", console=True)
-            np.copyto(self.buf.numpy(), build_canonical_mask(self.vocab_size, self.ranks))
+            np.copyto(self.buf.numpy(), build_canonical_mask(self.vocab_size, self.ranks, self.pack))
 
     def collect(self, out: Tensor):
         """Fill `out` on every rank, then release the shared buffer."""
