@@ -106,6 +106,9 @@ Official records are timed on 8 NVIDIA H100 GPUs from https://app.primeintellect
 
 ### Optional infgram embeddings (track 1)
 
+See the [50-step recipe](docs/BEST_RECIPE.md) and its
+[experiment history](docs/EVOLUTION_HISTORY.md) for the 3.28 target.
+
 The standard run opens no retrieval index. After the usual setup, choose a recipe with
 
 ```bash
@@ -430,6 +433,9 @@ update on Adam parameters based on the early portion of the document. This 'para
 The target loss for this track is lowered from 3.28 to 2.92, as per Andrej Karpathy's 350M-parameter llm.c baseline.
 This baseline generates a model with performance similar to the original GPT-2 Medium, whereas the first track's baseline generates a model on par with GPT-2 Small.
 All other rules remain the same.
+
+See the [230-step infgram results](docs/BEST_RECIPE.md#track-2-results) for the comparison
+with stock Medium and the limits of using an index that overlaps validation.
 
 > Note: `torch._inductor.config.coordinate_descent_tuning` is turned on after the record 6 (*).
 

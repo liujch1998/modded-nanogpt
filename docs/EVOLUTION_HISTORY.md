@@ -112,7 +112,7 @@ sample and a list of recent uncommon tokens from the same segment.
 A correctness check caught an assumption about suffix ordering for very long prefixes. We
 restored the reference search for ambiguous long queries and checked candidate IDs and metadata
 against it on 10,485,760 training positions and the entire validation slice. Later optimizations
-kept a verified shortcut for unique matches. The [native mask builder](track_1_short/canonical_mask.cpp)
+kept a verified shortcut for unique matches. The [native mask builder](../track_1_short/canonical_mask.cpp)
 also matched the Python canonical mask byte for byte.
 
 The 590-step variant with recent-token evidence passed seeds 42–46 at a **7.890 s** median
