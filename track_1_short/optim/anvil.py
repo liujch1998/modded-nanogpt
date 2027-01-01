@@ -7,7 +7,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 
-from track_1_short.config import USE_HINTS
+from track_1_short.config import TRACK2, TRACK2_EAGER, USE_HINTS
 from track_1_short.perf.bank_scalars import BankScalarStaging
 from track_1_short.perf.kernels.polar_express import XTX, XXT, ba_plus_cAA
 from track_1_short.perf.kernels.transpose import transpose_add, transpose_copy
@@ -56,7 +56,12 @@ FROBENIUS_MARGIN, FROBENIUS_EPS = 1.05, 1e-6
 SPLIT_BADDBMM_MIN_ROWS = 1024
 
 
-@torch.compile(dynamic=False, fullgraph=True) # Must use dynamic=False or else it's much slower
+def _compile(fn):
+    # The short launch path captures the PyTorch updates directly.
+    return fn if TRACK2_EAGER else torch.compile(fn, dynamic=False, fullgraph=True)
+
+
+@_compile
 def anvil_cascade(grad_chunk: torch.Tensor, velocity: torch.Tensor, momentum_t: torch.Tensor,
                   split_baddbmm: bool, fast_beta_t: torch.Tensor, fast_weight_t: torch.Tensor):
     """Twin-rail Nesterov momentum, then the ANVIL cascade that drives every singular value to ~1.
@@ -701,6 +706,14 @@ class AnvilAndAdam:
         t = p_state["step"]
 
         bias1, bias2 = 1 - beta1 ** t, 1 - beta2 ** t
+        if TRACK2:
+            from track_1_short.perf.kernels.replicated_adam import fused_adam_
+            scalars = (beta1, 1. - beta1, beta2, 1. - beta2, p_cfg.eps,
+                       lr * (bias2 ** 0.5 / bias1), lr * lr * p_cfg.weight_decay * p_cfg.wd_mul)
+            assert p_slice.is_contiguous() and grad_chunk.is_contiguous()
+            fused_adam_(p_slice, grad_chunk, p_state["exp_avg"], p_state["exp_avg_sq"], None, scalars)
+            return p_slice
+
         self._step_size_t.fill_(lr * (bias2 ** 0.5 / bias1))
         self._eff_wd_t.fill_(lr * lr * p_cfg.weight_decay * p_cfg.wd_mul)
 
@@ -720,7 +733,7 @@ class AnvilAndAdam:
         self._adam_update(param, grad_chunk, p_cfg)
 
     @staticmethod
-    @torch.compile(dynamic=False, fullgraph=True)
+    @_compile
     def _adam_update_step(p_slice, g_slice, exp_avg, exp_avg_sq, beta1, beta2, eps, step_size_t, eff_wd_t):
         """Compiled Adam update step."""
         exp_avg.mul_(beta1).add_(g_slice, alpha=1 - beta1)
@@ -746,7 +759,7 @@ class AnvilAndAdam:
         return bank.p_slice
 
     @staticmethod
-    @torch.compile(dynamic=False, fullgraph=True)
+    @_compile
     def _sign_aligned_decay_update(p, mantissa, update, wd_tensor, lr_tensor, gate_src):
         """
         Sign-aligned (cautious) weight decay + parameter update: decay applies only where the
@@ -760,7 +773,10 @@ class AnvilAndAdam:
         update = update.float()
         wd_factor = wd_tensor.to(torch.float32)
         lr_factor = lr_tensor.to(torch.float32)
-        p_precise_raw = (p.to(torch.uint32) << 16) | mantissa.to(torch.uint32)
+        # Signed int32 supports eager bit shifts. Both paths retain the
+        # same 32 bits and narrow the high half to uint16 after the shift.
+        dtype = torch.int32 if TRACK2_EAGER else torch.uint32
+        p_precise_raw = (p.to(dtype) << 16) | mantissa.to(dtype)
         p_precise = p_precise_raw.view(torch.float32)
         aligned = (gate_src.float() * p_precise) >= 0
         p_precise.copy_(p_precise - (p_precise * aligned * wd_factor * lr_factor) - (update * lr_factor))
@@ -768,7 +784,7 @@ class AnvilAndAdam:
         mantissa.copy_(p_precise_raw.to(torch.uint16))
 
     @staticmethod
-    @torch.compile(dynamic=False, fullgraph=True)
+    @_compile
     def _rail_equalizer(v_chunk, lane_energy, beta2, red_dim):
         """Equalize lanes (reduced over red_dim, the longer matrix dimension): each lane's update is
         rescaled by the inverse root of an EMA of its mean squared update, then the whole matrix is

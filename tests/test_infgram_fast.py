@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
+from track_1_short.config import HINT_COLUMNS, RECENT_BASE
 from track_1_short.infgram import PendingLookup
 from track_1_short.perf.infgram_prefetch import InfgramTransfers, _LimitedPool
 
@@ -128,7 +129,7 @@ class InfgramCudaTest(unittest.TestCase):
         from track_1_short.model.layers import norm
         rng = torch.Generator("cuda").manual_seed(13)
         n, d = 133, 512
-        data = torch.randint(0, 91, (n, 220), generator=rng, device="cuda", dtype=torch.int32)
+        data = torch.randint(0, 91, (n, HINT_COLUMNS), generator=rng, device="cuda", dtype=torch.int32)
         data[::3, :20] = 0
         data[1::3, :9] = 4
         data[2::3, :15] = 7
@@ -184,15 +185,15 @@ class InfgramCudaTest(unittest.TestCase):
         gen = torch.Generator("cuda").manual_seed(7)
         rows, vocab, scale = 127, 257, 0.125
         cells = torch.randint(NUM_CLASSES, (rows,), generator=gen, device="cuda")
-        ids = torch.randint(vocab, (rows, 220), generator=gen, device="cuda", dtype=torch.int32)
+        ids = torch.randint(vocab, (rows, HINT_COLUMNS), generator=gen, device="cuda", dtype=torch.int32)
         ids[::2, :20] = 5
         ids[:, 20] = 2100  # metadata must never be treated as a token
         ids[:, 28:] = -1
         ids[:, 28:38] = torch.arange(10, device="cuda") + torch.randint(
             0, 16384, (rows, 10), generator=gen, device="cuda", dtype=torch.int32) * 65536
-        ids[:, 156:172] = torch.arange(16, device="cuda") + torch.randint(
+        ids[:, RECENT_BASE:RECENT_BASE + 16] = torch.arange(16, device="cuda") + torch.randint(
             0, 480, (rows, 16), generator=gen, device="cuda", dtype=torch.int32) * 65536
-        ids[::5, 156:] = -1
+        ids[::5, RECENT_BASE:] = -1
         ids[::3, 21:25] = 5  # overlap with the primary update and duplicate a local entry
         ids[:, 26] %= 7
         bias = torch.randn(BIAS_SIZE, device="cuda", generator=gen, requires_grad=True)
@@ -231,7 +232,7 @@ class InfgramCudaTest(unittest.TestCase):
             expected[row, col] += extra
             objective = objective + (extra * dy.float()[row, col] * scale).sum()
             from track_1_short.perf.kernels.infgram_bias import NEIGHBOR, NEIGHBOR_TOK
-            pairs = ids[:, 28:156]
+            pairs = ids[:, 28:RECENT_BASE]
             tid = (pairs & 65535).masked_fill(pairs < 0, 0)
             columns = pos[tid] if pos is not None else tid
             valid = (pairs >= 0) & (columns >= 0)
@@ -242,7 +243,7 @@ class InfgramCudaTest(unittest.TestCase):
             expected[row, col] += shift
             objective = objective + (shift * dy.float()[row, col] * scale).sum()
             from track_1_short.perf.kernels.infgram_bias import RECENT, RECENT_SCORE, RECENT_TOK
-            pairs = ids[:, 156:]
+            pairs = ids[:, RECENT_BASE:]
             tid = (pairs & 65535).masked_fill(pairs < 0, 0)
             columns = pos[tid] if pos is not None else tid
             valid = (pairs >= 0) & (columns >= 0)

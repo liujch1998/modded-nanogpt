@@ -85,6 +85,19 @@ class InfgramHints(nn.Module):
         # Publish in place after warmup so captured graphs retain their pointers.
         self.bias.copy_(_initial_bias(frequencies))
 
+    def eval_bias(self):
+        """Correct the relative strengths of the four sources for the dense validation prior."""
+        # The frequency term on a primary or neighboring continuation
+        # duplicates evidence from the static conditional probabilities.
+        bias = self.bias.clone()
+        bias[BIAS_ROWS:LOCAL].mul_(0.65)
+        bias[LOCAL:LOCAL_TOK].mul_(1.05)
+        bias[LOCAL_TOK:NEIGHBOR].mul_(1.15)
+        bias[NEIGHBOR:NEIGHBOR_TOK].mul_(0.94)
+        bias[NEIGHBOR_TOK:RECENT].mul_(0.75)
+        bias[RECENT:].mul_(1.20)
+        return bias
+
     def forward(self, weight: Tensor, ids: Tensor) -> Hints:
         cells = infgram_class(ids)
         # The candidates read the current token table without adding another

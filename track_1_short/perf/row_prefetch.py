@@ -126,15 +126,19 @@ class PrefetchStaging:
 
 def cycle_wants(batches: list[Batch], value_embed_rows: Callable[[list[np.ndarray]], np.ndarray]):
     """The prep job: a cycle's n-gram want list and value_embeds want list. Pure numpy."""
-    return (sorted_unique_rows([b.ngram_ids_cpu for b in batches]),
-            value_embed_rows([b.inputs_cpu for b in batches]))
+    # Track 2 keeps only the value embeddings. Its empty n-gram arrays
+    # never need concatenation, sorting or a collective.
+    rows = batches[0].ngram_ids_cpu
+    if len(rows):
+        rows = sorted_unique_rows([b.ngram_ids_cpu for b in batches])
+    return rows, value_embed_rows([b.inputs_cpu for b in batches])
 
 
 @dataclass(slots=True)
 class NextPull:
     """The pulls requested at an event step, for the cycle at `cycle` (positions in the step sequence)."""
     event: int
-    ngram: RowPull
+    ngram: RowPull | None
     value_embeds: RowPull
     cycle: list[int]
 
@@ -145,8 +149,8 @@ class RowPrefetch:
     after_forward, (backward, ngram.accumulate_grad), post_prep, then the optimizer runs
     optimizer_event's hooks."""
 
-    def __init__(self, ngram: NgramTable, value_embeds: ValueEmbedPull, batches: ScheduledBatches,
-                 steps: Sequence[int], is_update: Callable[[int], bool], staging: PrefetchStaging):
+    def __init__(self, ngram: NgramTable | None, value_embeds: ValueEmbedPull, batches: ScheduledBatches,
+                 steps: Sequence[int], is_update: Callable[[int], bool], staging: PrefetchStaging | None):
         self.ngram = ngram
         self.value_embeds = value_embeds
         self.batches = batches
@@ -175,19 +179,20 @@ class RowPrefetch:
         """Top of the step: make sure the tables hold this step's cycle, start the next cycle's pulls at
         an event, and return this step's n-gram cache slots."""
         i = self.position[step]
-        if self.ngram.live is None:  # first step of the run: nothing to hide the pulls under
+        if self.live_cycle is None:  # first step of the run: nothing to hide the pulls under
             assert self.value_embeds.live is None
             cycle = self._cycle_from(i)
             ngram_want, value_embed_want = cycle_wants(self._batches(cycle), self.value_embeds.want_rows)
-            self.ngram.start_cycle(self.ngram.fill(ngram_want))
+            if self.ngram is not None:
+                self.ngram.start_cycle(self.ngram.fill(ngram_want))
             self.value_embeds.fill(value_embed_want)
             self.live_cycle = cycle
-        elif self.ngram.cached is not self.ngram.live:  # an eval pull overwrote the cache
+        elif self.ngram is not None and self.ngram.cached is not self.ngram.live:  # an eval pull overwrote the cache
             self.ngram.restore_cache()
         assert i in self.live_cycle, f"step {step} is outside the cycle the tables hold"
         if self.is_update(step):
             self._request(i)
-        return self.ngram.slots(self.ngram.live, row_ids)
+        return self.ngram.slots(self.ngram.live, row_ids) if self.ngram is not None else row_ids
 
     def _request(self, i: int):
         cycle = self._cycle_from(i + 1)
@@ -203,13 +208,16 @@ class RowPrefetch:
         # value_embeds first at every stage, on every rank (the collective order).
         value_embed_pull = self.value_embeds.request(self.staging.value_embed_ring.upload(value_embed_want),
                                                      value_embed_want)
-        ngram_pull = self.ngram.request(self.staging.ngram_ring.upload(ngram_want), ngram_want)
+        ngram_pull = None
+        if self.ngram is not None:
+            ngram_pull = self.ngram.request(self.staging.ngram_ring.upload(ngram_want), ngram_want)
         self.next_pull = NextPull(event=i, ngram=ngram_pull, value_embeds=value_embed_pull, cycle=cycle)
 
     def after_forward(self, step: int):
         if self.next_pull is not None and self.next_pull.event == self.position[step]:
             self.value_embeds.exchange_ids(self.next_pull.value_embeds)
-            self.ngram.exchange_ids(self.next_pull.ngram)
+            if self.ngram is not None:
+                self.ngram.exchange_ids(self.next_pull.ngram)
 
     def post_prep(self, step: int):
         """End of the step: post the next event's want-list build to the prep thread, once it is close enough."""
@@ -230,9 +238,10 @@ class RowPrefetch:
         if self.next_pull is None:
             return
         self.value_embeds.start_land(self.next_pull.value_embeds)
-        self.ngram.start_land(self.next_pull.ngram)
-        # Behind the serves, so it delays neither exchange; it writes no row they read.
-        self.ngram.bring_current(self.next_pull.ngram)
+        if self.ngram is not None:
+            self.ngram.start_land(self.next_pull.ngram)
+            # Behind the serves, so it delays neither exchange; it writes no row they read.
+            self.ngram.bring_current(self.next_pull.ngram)
 
     def land_next_cycle(self):
         """Phase 3 of an event's optimizer step: the pulled n-gram rows go into the cache and become live.
@@ -242,8 +251,9 @@ class RowPrefetch:
             return
         pull, cycle = self.next_pull, self.next_pull.cycle
         self.next_pull = None
-        self.ngram.complete_land()
-        self.ngram.start_cycle(pull.ngram)
+        if self.ngram is not None:
+            self.ngram.complete_land()
+            self.ngram.start_cycle(pull.ngram)
         self.live_cycle = cycle
 
     def optimizer_event(self, step: int, lr: float, weight_decay: float, eps: float) -> "CycleEvent | None":
@@ -258,7 +268,9 @@ class RowPrefetch:
         if self.prep_pending is not None:
             self.prep_pending[1].result()
             self.prep_pending = None
-        assert self.next_pull is None and self.ngram.grads_in_flight is None and self.ngram.landing is None
+        assert self.next_pull is None
+        if self.ngram is not None:
+            assert self.ngram.grads_in_flight is None and self.ngram.landing is None
         assert self.value_embeds.grads_in_flight is None and self.value_embeds.landing is None
 
 
@@ -273,13 +285,30 @@ class CycleEvent:
 
     def launch(self):
         self.prefetch.value_embeds.send_grads()
-        self.prefetch.ngram.send_grads()
+        if self.prefetch.ngram is not None:
+            self.prefetch.ngram.send_grads()
         self.prefetch.value_embeds.zero_sent_grads()
 
     def update(self):
         self.prefetch.value_embeds.adam_update()
-        self.prefetch.ngram.adam_update(self.step, self.lr, self.weight_decay, self.eps)
+        if self.prefetch.ngram is not None:
+            self.prefetch.ngram.adam_update(self.step, self.lr, self.weight_decay, self.eps)
         self.prefetch.serve_next_cycle()
 
     def finish(self):
         self.prefetch.land_next_cycle()
+
+
+class DensePrefetch(RowPrefetch):
+    """The narrow Track 2 table needs no CPU row lists. Keep retrieval ahead of the current step."""
+
+    def forward_slots(self, step: int, row_ids: Tensor) -> Tensor:
+        assert self.ngram is None
+        return row_ids
+
+    def post_prep(self, step: int):
+        i = min(self.position[step] + PREP_SLACK_STEPS, len(self.steps) - 1)
+        self.batches.peek(self.steps[i])
+
+    def serve_next_cycle(self):
+        self.value_embeds.start_land()

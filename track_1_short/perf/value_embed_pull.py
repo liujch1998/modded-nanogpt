@@ -166,3 +166,35 @@ class ValueEmbedPull:
         scatter_add_rows(received, pull.asked - first, grad)
         grad.mul_(1.0 / self.world_size)  # exact in fp16: world_size is a power of two
         self.optimizer.adam_update_shard(self.param, grad)
+
+
+class DenseValueEmbeds(ValueEmbedPull):
+    """Keep the same sharded Adam, exchanging the whole narrow table at each event."""
+
+    @torch.no_grad()
+    def send_grads(self):
+        assert self.param.grad is None and self.grads_in_flight is None
+        self.grads_in_flight = dist.reduce_scatter_tensor(self.grad_shard, self.grad_accum, async_op=True)
+
+    def zero_sent_grads(self):
+        # The reduction's input remains live until adam_update.
+        pass
+
+    @torch.no_grad()
+    def adam_update(self):
+        self.grads_in_flight.wait()
+        self.grads_in_flight = None
+        self.grad_accum.zero_()
+        self.grad_shard.mul_(1.0 / self.world_size)  # exact for a power of two
+        self.optimizer.adam_update_shard(self.param, self.grad_shard)
+
+    @torch.no_grad()
+    def start_land(self, pull=None):
+        assert self.landing is None
+        self.landing = dist.all_gather_into_tensor(
+            self.param.data, self.param.data[self.own_rows], async_op=True)
+
+    def complete_land(self):
+        if self.landing is not None:
+            self.landing.wait()
+            self.landing = None

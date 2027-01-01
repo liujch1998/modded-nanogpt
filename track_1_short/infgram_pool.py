@@ -2,6 +2,10 @@
 import ctypes
 import threading
 
+import torch
+
+from track_1_short.config import TRACK2
+
 
 class Request:
     """An outstanding native request owns its input and pinned output until completion."""
@@ -28,7 +32,11 @@ class Request:
 class NativePool:
     """A single context-managed set of workers for a preloaded index."""
 
-    def __init__(self, engine, *, reserved=None, spare=None):
+    def __init__(self, engine, *, reserved=None, spare=None, raw_votes=False):
+        if raw_votes and not (TRACK2 and engine.match_info and engine.support == 20):
+            raise ValueError("Raw votes require the Track 2 hint layout")
+        self.raw_votes = raw_votes
+        self.columns = 28 + 160 + 32 if raw_votes else engine.columns
         if reserved is None:
             reserved = min(3, engine.threads // 8)
         if spare is None:
@@ -40,7 +48,7 @@ class NativePool:
         self.lock = threading.Lock()
         self.closed = False
         ptr, i = ctypes.c_void_p, ctypes.c_int
-        self.lib.create_pool.argtypes = [ptr, ptr, ctypes.c_int64, i, i, i, i, i, i, i, ptr, ptr, ptr, ptr]
+        self.lib.create_pool.argtypes = [ptr, ptr, ctypes.c_int64, i, i, i, i, i, i, i, ptr, ptr, ptr, ptr, i, i]
         self.lib.create_pool.restype = ptr
         self.lib.enqueue.argtypes = [ptr, ptr, ptr, i, i, i, ptr]
         self.lib.enqueue.restype = ptr
@@ -51,7 +59,7 @@ class NativePool:
         self.ptr = self.lib.create_pool(
             engine.tokens.ctypes.data, engine.table.ctypes.data, engine.tokens.size, engine.width,
             engine.support, engine.min_count, engine.threads, reserved, spare, engine.match_info,
-            engine.directory_ptr, engine.links_ptr, engine.minima_ptr, engine.inverse_ptr,
+            engine.directory_ptr, engine.links_ptr, engine.minima_ptr, engine.inverse_ptr, engine.inverse_width, raw_votes,
         )
         if not self.ptr:
             raise RuntimeError("Could not start infgram lookup workers")
@@ -60,6 +68,9 @@ class NativePool:
         return self
 
     def submit_batch(self, ids, bounds, output, method, validation):
+        if (output.shape != (len(ids), self.columns) or output.dtype != torch.int32
+                or not output.is_contiguous() or output.device.type != "cpu"):
+            raise ValueError("Invalid native lookup output buffer")
         job = Request(self, ids, output)
         with self.lock:
             if self.closed:

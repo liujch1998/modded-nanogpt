@@ -29,7 +29,8 @@ inline int prefix_length(const uint16_t *a, const uint16_t *b, int n) {
 // and its common prefix length with rank i-1, capped at 64 tokens. No queries
 // or model state are inputs to this table.
 extern "C" int build_links(const uint16_t *tokens, const uint8_t *table, i64 count, int width,
-                            i64 start, i64 end, int threads, Link *output, uint32_t *inverse) {
+                            i64 start, i64 end, int threads, Link *output, uint8_t *inverse, int inverse_width) {
+    if (inverse && inverse_width != 3 && inverse_width != 4) return 1;
     if (start < 0 || start > end || end > count || width < 1 || width > 8) return 1;
     auto offset = [&](i64 rank) {
         uint64_t bytes = 0;
@@ -52,7 +53,7 @@ extern "C" int build_links(const uint16_t *tokens, const uint8_t *table, i64 cou
                 if (pos < 0) {failed = 1; pos = 0;}
                 __builtin_prefetch(tokens + pos - (pos > 0));
                 if (pos + 16 < count) __builtin_prefetch(tokens + pos + 16);
-                if (inverse) __builtin_prefetch(inverse + pos, 1);
+                if (inverse) __builtin_prefetch(inverse + inverse_width * pos, 1);
                 locations[j] = pos;
             }
             for (int j = 0; j < active; ++j) {
@@ -70,7 +71,16 @@ extern "C" int build_links(const uint16_t *tokens, const uint8_t *table, i64 cou
                 else if (id > 50256) failed |= 4;
                 // The inverse is optional. It only ever suggests a rank:
                 // extension verifies it with the original suffix array.
-                if (inverse) __atomic_store_n(inverse + pos, uint32_t(rank), __ATOMIC_RELAXED);
+                if (inverse) {
+                    if (inverse_width == 3) {
+                        // Each suffix has its own three bytes. Even a malformed
+                        // table with duplicate offsets cannot race on a store.
+                        for (int k = 0; k < 3; ++k)
+                            __atomic_store_n(inverse + 3 * pos + k, uint8_t(rank >> (8 * k)), __ATOMIC_RELAXED);
+                    } else {
+                        __atomic_store_n(reinterpret_cast<uint32_t *>(inverse) + pos, uint32_t(rank), __ATOMIC_RELAXED);
+                    }
+                }
                 output[rank] = {id, uint8_t(rank > 0 ? l : 0)};
                 prev = pos;
             }

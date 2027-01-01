@@ -3,6 +3,8 @@ import torch
 import triton
 import triton.language as tl
 
+from track_1_short.config import HINT_COLUMNS
+
 NUM_CLASSES = 8 * 5 * 5
 
 
@@ -29,7 +31,7 @@ def _classify(IDS, OUT, N, STRIDE: tl.constexpr, ROWS: tl.constexpr):
 
 @torch.library.custom_op("nanogpt::infgram_class", mutates_args=())
 def infgram_class(ids: torch.Tensor) -> torch.Tensor:
-    assert ids.is_contiguous() and ids.dtype == torch.int32 and ids.size(1) == 220
+    assert ids.is_contiguous() and ids.dtype == torch.int32 and ids.size(1) == HINT_COLUMNS
     out = ids.new_empty(ids.size(0), dtype=torch.int64)
     _classify[(triton.cdiv(ids.size(0), 4),)](ids, out, ids.size(0), ids.size(1), 4, num_warps=4)
     return out

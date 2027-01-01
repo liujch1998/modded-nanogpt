@@ -1,4 +1,4 @@
-"""The GPT model: embeddings, 11 transformer blocks with MUDD skip connections, and the loss."""
+"""GPT embeddings, transformer layers with MUDD skip connections and token loss."""
 import math
 from dataclasses import dataclass
 
@@ -6,9 +6,12 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from track_1_short.config import HINTS_100B, MODEL_DIM, USE_HINTS
+from track_1_short.config import HINTS_100B, MODEL_DIM, TRACK2, TRACK2_EAGER, USE_HINTS
 from track_1_short.model.infgram_hints import InfgramHints
+from track_1_short.perf.kernels.eval_ce import eval_ce
+from track_1_short.perf.kernels.residual_blend import blend
 from track_1_short.perf.kernels.infgram_bias import shift_logits
+from track_1_short.perf.kernels.infgram_prior import EXTRA_ROWS, IndexPrior
 from track_1_short.perf.kernels.infgram_mean import InfgramMean
 from track_1_short.model.attention import AttnArgs, CausalSelfAttention, Yarn
 from track_1_short.model.layers import CastedLinearT, next_multiple_of_n, norm
@@ -31,16 +34,18 @@ from track_1_short.perf.kernels.value_embed import value_embed_lookup
 from track_1_short.perf.residual_fusion import rms_norm_with_head, scale, scale_add
 from track_1_short.sampled_softmax import SampledLoss
 
-# Layer topology (11 layers). Depth cut from record #360 (ANVIL2): layer 7 is removed whole -- its
-# residual scaling and x0 injection stay, so cache[7] still exists -- and layers 4 and 9 run
-# their MLP only. Layer 6 has had no attention since @YouJiacheng; it adds a gated skip from layer 3.
+# The original layers follow record #360 (ANVIL2), including @YouJiacheng's
+# gated skip from layer 3 into layer 6. The residual positions index the gates
+# and cached skips. Track 2 runs four attention blocks and four MLPs. Its eight
+# Q/K groups, eight V/O matrices and eight MLP matrices shard evenly over eight ranks.
 NUM_LAYERS = 11
-NO_ATTN_LAYERS = (4, 6, 7, 9)
-NO_MLP_LAYERS = (7,)
-ATTN_LAYERS = tuple(i for i in range(NUM_LAYERS) if i not in NO_ATTN_LAYERS)  # (0, 1, 2, 3, 5, 8, 10)
+NO_ATTN_LAYERS = (1, 2, 4, 5, 6, 7, 9) if TRACK2 else (4, 6, 7, 9)
+NO_MLP_LAYERS = (1, 2, 4, 5, 6, 7, 9) if TRACK2 else (7,)
+ATTN_LAYERS = tuple(i for i in range(NUM_LAYERS) if i not in NO_ATTN_LAYERS)
+MLP_LAYERS = tuple(i for i in range(NUM_LAYERS) if i not in NO_MLP_LAYERS)
 # Long sliding window (with a partial key offset) on these layers, short on the other attention layers.
 LONG_WINDOW_LAYERS = (3, 10)
-PAIRED_HEAD_LAYERS = (0, 2, 5)
+PAIRED_HEAD_LAYERS = (0,) if TRACK2 else (0, 2, 5)
 
 # Mixed head widths, from record #360. The long-window layers keep full-width d_qk = 128 query/key
 # heads; every other attention layer runs d_qk = 64 with a fully rotating rotary. The HALF_V_LAYERS
@@ -48,8 +53,8 @@ PAIRED_HEAD_LAYERS = (0, 2, 5)
 # no attention. The banks keep full-width (128) heads: a narrow layer reads the leading 64 of each
 # head's Q/K/V rows and of each head's O columns, and the rest never get a gradient.
 WIDE_QK_LAYERS = LONG_WINDOW_LAYERS
-HALF_V_LAYERS = (1, 8)
-NARROW_QK_LAYERS = tuple(i for i in ATTN_LAYERS if i not in WIDE_QK_LAYERS + HALF_V_LAYERS)  # (0, 2, 5)
+HALF_V_LAYERS = (8,) if TRACK2 else (1, 8)
+NARROW_QK_LAYERS = tuple(i for i in ATTN_LAYERS if i not in WIDE_QK_LAYERS + HALF_V_LAYERS)
 NARROW_HEAD_DIM = 64  # the narrow query/key heads' width, and the halved value/output heads'
 # Softmax scales at the start of training (YaRN grows them with the window): the narrow layers' from
 # record #360; the wide layers' is record #360's Yarn default.
@@ -60,7 +65,7 @@ WIDE_ATTN_SCALE = 0.085
 ATTN_WIDTH_GROUPS = {"narrow": NARROW_QK_LAYERS, "half_v": HALF_V_LAYERS, "wide": WIDE_QK_LAYERS}
 # Attention-bank slot order: slot j of qk_bank / vo_bank belongs to layer ATTN_BANK_ORDER[j], so each
 # width group is a contiguous run of slots, and the d_qk = 64 groups (narrow, half_v) lead.
-ATTN_BANK_ORDER = sum(ATTN_WIDTH_GROUPS.values(), ())  # (0, 2, 5, 1, 8, 3, 10)
+ATTN_BANK_ORDER = sum(ATTN_WIDTH_GROUPS.values(), ())
 NUM_QK64_SLOTS = len(NARROW_QK_LAYERS) + len(HALF_V_LAYERS)
 assert sorted(ATTN_BANK_ORDER) == list(ATTN_LAYERS), "every attention layer needs exactly one width group"
 assert ATTN_BANK_ORDER[NUM_QK64_SLOTS:] == WIDE_QK_LAYERS
@@ -72,9 +77,9 @@ XSA_LAYERS = (1, 3)
 # last layer and the post-loop MUDD mix read cache[7].
 CACHE_LAYERS = (3, 7)
 # Token value embeddings are added to V on these layers, one embedding plane each.
-VALUE_EMBED_LAYERS = (1, 2, 8, 10)
+VALUE_EMBED_LAYERS = (8, 10) if TRACK2 else (1, 2, 8, 10)
 # ...each gated by a learned per-head gate, except the last layer, whose gate comes from MUDD.
-VALUE_EMBED_GATE_LAYERS = (1, 2, 8)
+VALUE_EMBED_GATE_LAYERS = (8,) if TRACK2 else (1, 2, 8)
 # The gate reads this many leading channels of both the normed attention input and the value embedding.
 VALUE_EMBED_GATE_CHANNELS = 6
 # Residual injection sites, from record #360. x0 (the normed input embedding) is added back into the
@@ -104,11 +109,11 @@ LAST_LAYER_MUDD_COEFS = 14
 # gates, one lane per injection site for x0 / the n-gram embedding, one for the layer-6 skip.
 MUDD_GATE_HEAD_LANES = MODEL_DIM // 128
 MUDD_GATE_SCALE = 0.1  # the gates' output scale at init; biases are stored pre-divided by it
-# MLP bank: 12 slots of (c_fc, c_proj), 24 matrices for even sharding over 8 GPUs. Slot i is layer i's
-# MLP, slot 11 is PARALLEL_MLP_SLOT, slot 7 is dead (NO_MLP_LAYERS) but keeps the bank even.
-NUM_MLP_SLOTS = 12
+# Track 2 packs only the active MLPs, ordered by residual position. The
+# record layout keeps slot 7 empty and the extra layer-8 projection in slot 11.
+NUM_MLP_SLOTS = len(MLP_LAYERS) if TRACK2 else 12
 # MLP hidden size, cut from 4 * 768 = 3072 in record #360.
-MLP_HIDDEN_DIM = 1024 if HINTS_100B else (1792 if USE_HINTS else 2816)
+MLP_HIDDEN_DIM = (768 if TRACK2 else 1024) if HINTS_100B else (1792 if USE_HINTS else 2816)
 
 # Static FP8 scales of the attention projection's input (e4m3, saturates entries beyond |8|) and of
 # its incoming gradient, both from record #360.
@@ -117,7 +122,9 @@ FP8_ATTN_GRAD_SCALE = 1.0 / 448.0
 
 # Validation computes the loss over slabs of this many rows (record #360), so its [rows, vocab] fp32
 # logits (6.6 GB per slab) stay small next to the rank's 16 GB n-gram shard.
-EVAL_CE_SLAB_ROWS = 32768
+# Track 2 stores a single e4m3 byte per logit, and can score twice
+# as many tokens in a slab without increasing the live allocation.
+EVAL_CE_SLAB_ROWS = 65536 if TRACK2 else 32768
 
 # FP8 MLP scales (see perf/kernels/mlp.py), from record #360.
 FP8_MLP_X_SCALE = 2 ** -4      # static: post-RMS-norm rows have max|x| <= sqrt(768) = 27.7 < 448 * 2^-4
@@ -143,10 +150,9 @@ class ForwardScheduleConfig:
     sampled_loss: SampledLoss | None = None
 
 class GPT(nn.Module):
-    """Training runs every projection in fp8 (the attention QKV, the MLP, the lm_head loss); validation
-    runs the bf16 path under no_grad."""
+    """Training runs projections in FP8. Validation uses BF16 with an FP8 output projection in Track 2."""
     def __init__(self, vocab_size: int, num_layers: int, num_heads: int, head_dim: int, model_dim: int, max_seq_len: int,
-                 *, ngram_dim: int, world_size: int, device: torch.device):
+                 *, ngram_dim: int, world_size: int, device: torch.device, prior: IndexPrior | None = None):
         super().__init__()
         assert num_layers == NUM_LAYERS
         self.world_size = world_size
@@ -167,8 +173,8 @@ class GPT(nn.Module):
         # The n-gram table rows the current update cycle (or eval batch) reads, pulled from their owning
         # ranks (see track_1_short/ngram_table.py). Sized for the largest forward, two rows per token,
         # which also holds a training cycle (NgramTable asserts it).
-        self.register_buffer("ngram_cache", torch.zeros(2 * max_seq_len, ngram_dim, dtype=torch.bfloat16, device=device),
-                             persistent=False)
+        cache = None if TRACK2 else torch.zeros(2 * max_seq_len, ngram_dim, dtype=torch.bfloat16, device=device)
+        self.register_buffer("ngram_cache", cache, persistent=False)
 
         # Canonical token mask for the validation softmax, one bit per (prev, cur) pair.
         # Allocated all-zero == no masking.
@@ -195,7 +201,9 @@ class GPT(nn.Module):
         self.init_mudd_gate(model_dim)
 
         self.hints = InfgramHints(model_dim, self.vocab_size) if USE_HINTS else None
-
+        self.prior = prior
+        if TRACK2 and prior is None:
+            self.prior = IndexPrior(self.vocab_size, device=device, extra_rows=EXTRA_ROWS, defer_extra=True)
         # Auto-label parameters
         for name, param in self.named_parameters():
             param.label = name.replace('.weight', '')
@@ -242,9 +250,9 @@ class GPT(nn.Module):
         # own independent whitening: a slot's 2 * num_heads heads (Q heads, then K heads) are
         # num_heads groups of two full-width heads.
         qk_groups_per_slot = num_heads
-        num_qk_groups = num_slots * qk_groups_per_slot  # 42
+        num_qk_groups = num_slots * qk_groups_per_slot
         self._num_qk_groups = num_qk_groups
-        num_qk_padded = next_multiple_of_n(num_qk_groups, n=self.world_size)  # 48
+        num_qk_padded = next_multiple_of_n(num_qk_groups, n=self.world_size)
         self.qk_bank = nn.Parameter(torch.empty(num_qk_padded, 2 * head_dim, model_dim))
         self.qk_bank.reshape = (num_qk_padded, 2 * head_dim, model_dim)
 
@@ -252,8 +260,8 @@ class GPT(nn.Module):
         # V is stored [out = hdim, in = model_dim] and O [out = model_dim, in = hdim], both nn.Linear
         # layout (record #360); the two shapes coincide because hdim == model_dim.
         assert hdim == model_dim
-        num_vo_real = 2 * num_slots  # 14
-        num_vo_padded = next_multiple_of_n(num_vo_real, n=self.world_size)  # 16
+        num_vo_real = 2 * num_slots
+        num_vo_padded = next_multiple_of_n(num_vo_real, n=self.world_size)
         self.vo_bank = nn.Parameter(torch.empty(num_vo_padded, hdim, model_dim))
         self.vo_bank.reshape = (num_vo_padded, hdim, model_dim)
 
@@ -288,10 +296,11 @@ class GPT(nn.Module):
     def init_mlp(self, model_dim):
         # MLP bank: stores c_fc and c_proj for all NUM_MLP_SLOTS slots.
         self.mlp_hdim = MLP_HIDDEN_DIM
-        self.mlp_bank = nn.Parameter(torch.empty(NUM_MLP_SLOTS, 2, self.mlp_hdim, model_dim))  # (12, 2, 2816, 768)
-        self.mlp_bank.reshape = (2 * NUM_MLP_SLOTS, self.mlp_hdim, model_dim)  # Shape for sharding: (24, 2816, 768)
-        # The optimizer leaves these matrices untouched: c_fc and c_proj of each NO_MLP_LAYERS slot.
-        self.mlp_bank.frozen_matrices = frozenset(2 * layer + j for layer in NO_MLP_LAYERS for j in (0, 1))
+        self.mlp_bank = nn.Parameter(torch.empty(NUM_MLP_SLOTS, 2, self.mlp_hdim, model_dim))
+        self.mlp_bank.reshape = (2 * NUM_MLP_SLOTS, self.mlp_hdim, model_dim)
+        # Only the record layout has untrained slots between active layers.
+        unused = () if TRACK2 else NO_MLP_LAYERS
+        self.mlp_bank.frozen_matrices = frozenset(2 * layer + j for layer in unused for j in (0, 1))
 
         # improved init scale by @YouJiacheng and @srashedll
         std = 0.5 * model_dim ** -0.5
@@ -350,7 +359,7 @@ class GPT(nn.Module):
 
         # The n-gram table itself is sharded across ranks and lives in NgramTable; the model keeps its
         # +-1 sign pool (identical on every rank: main() broadcasts it).
-        ngram_sign_pool = torch.randn(NGRAM_SIGN_POOL_ROWS, self.ngram_dim).sign().to(torch.bfloat16)
+        ngram_sign_pool = None if TRACK2 else torch.randn(NGRAM_SIGN_POOL_ROWS, self.ngram_dim).sign().to(torch.bfloat16)
         self.register_buffer('ngram_sign_pool', ngram_sign_pool)
 
         self.post_lambdas = nn.Parameter(torch.ones(num_layers, 2))
@@ -497,7 +506,7 @@ class GPT(nn.Module):
         """Layer i's gated x0 and n-gram injections into the residual stream (layer 0's n-gram is pre-loop)."""
         if i in X0_INJECT_LAYERS:
             x = x + x0 * x0_gates[i]
-        if i in BIGRAM_INJECT_LAYERS and i != 0:
+        if x0_bigram is not None and i in BIGRAM_INJECT_LAYERS and i != 0:
             x[..., :self.ngram_dim] = x[..., :self.ngram_dim] + x0_bigram * bigram_gates[i]
         return x
 
@@ -547,13 +556,13 @@ class GPT(nn.Module):
         value_embed_grad (training only) is the persistent fp16 buffer value_embeds' gradient accumulates
         into (perf/value_embed_pull.py); value_embeds itself never gets a .grad.
 
-        Layer topology (11 layers, 0-indexed):
-          - attention on ATTN_LAYERS (0, 1, 2, 3, 5, 8, 10); short sliding window except layers 3 and 10
-            (long window, partial key offset). Layer 6 adds a gated skip from layer 3 instead of attention;
-            layers 4 and 9 run only their MLP; layer 7 only rescales and re-injects x0 / bigram
+        Layer topology uses 11 residual positions. See ATTN_LAYERS and MLP_LAYERS for
+        each preset. Layer 6 adds a gated skip from layer 3. The original layout keeps residual
+        scaling and input injection at inactive blocks. Track 2 skips those updates.
+          - attention uses short windows except at 3 and 10 (long window, partial key offset)
           - head widths: query/key 128 on the long-window layers 3, 10 and 64 elsewhere; value/output
             64 on layers 1, 8 and 128 elsewhere
-          - paired-head attention on layers 0, 2, 5; token value embeddings added to V on 1, 2, 8, 10
+          - paired attention on PAIRED_HEAD_LAYERS and token values on active VALUE_EMBED_LAYERS
           - MUDD gates are computed from x0 (for layers 0-3) and at the start of layer 4 (for layers 4-10);
             the last layer and the post-loop mix use MUDD dense connections over cached layer outputs
         """
@@ -569,6 +578,8 @@ class GPT(nn.Module):
 
         # FP8 is training-only; validation runs the bf16 path.
         use_fp8 = self.training
+        # The compiled training pass already fuses most residuals.
+        fuse_residuals = TRACK2 and (TRACK2_EAGER if self.training else not torch.is_grad_enabled())
         attn_f8_weights = self._attn_fp8_weights() if use_fp8 else None
         mlp_up_f8 = self._mlp_up_f8.unbind(0) if use_fp8 else None
 
@@ -588,7 +599,7 @@ class GPT(nn.Module):
         x0_gates = [None] * self.num_layers
         bigram_gates = [None] * self.num_layers
         attn_weights = self._attn_weights()
-        mlp_all = self.mlp_bank.flatten(0, 1).unbind(0)  # 24 tensors of [mlp_hdim, dim]
+        mlp_all = self.mlp_bank.flatten(0, 1).unbind(0)
         mlp_fcs = mlp_all[0::2]    # even indices: c_fc
         mlp_projs = mlp_all[1::2]  # odd indices: c_proj
 
@@ -611,8 +622,10 @@ class GPT(nn.Module):
         #   rows = ngram_cache[slots] + ngram_sink    # the sink is exact zeros: it only catches the gradient
         #   x0_bigram = rows[:T] * sign_pool[bigram_sign] + rows[T:] * sign_pool[trigram_sign]
         # computed by one opaque kernel so x0_bigram is materialised once (perf/kernels/ngram_embed.py).
-        x0_bigram = ngram_embedding(self.ngram_cache, bigram_input_seq, self.ngram_sign_pool, input_seq,
-                                    ngram_sink)[None]                                     # (1, seq, ngram_dim)
+        x0_bigram = None
+        if self.ngram_cache is not None:
+            x0_bigram = ngram_embedding(self.ngram_cache, bigram_input_seq, self.ngram_sign_pool,
+                                        input_seq, ngram_sink)[None]
 
         # Value embeddings - always computed (not precomputed)
         # Shifted .01 ... 234 structure on token value embeddings by @photomz
@@ -640,8 +653,9 @@ class GPT(nn.Module):
         )
 
         # Initialize residual stream with pre-layer-0 bigram injection
-        x = x0.clone()
-        x[..., :self.ngram_dim] = x[..., :self.ngram_dim] + x0_bigram * bigram_gates[0]
+        if x0_bigram is not None:
+            x = x0.clone()
+            x[..., :self.ngram_dim] = x[..., :self.ngram_dim] + x0_bigram * bigram_gates[0]
         skip_gate_out = None
         post_skip_gate = None
 
@@ -652,8 +666,6 @@ class GPT(nn.Module):
         # so it is normed, and in fp8 quantized, once and shared. The post-loop mix reads it too.
         late_attn_in = None
         for i in range(self.num_layers):
-            c_fc = mlp_fcs[i]
-            c_proj = mlp_projs[i]
             mu = None
 
             if i == POST_GATE_LAYER:
@@ -667,10 +679,15 @@ class GPT(nn.Module):
             if i == 6:
                 assert post_skip_gate is not None
                 skip_gate_out = torch.sigmoid(skip_lambda) * post_skip_gate
-                x = x + skip_gate_out * cache[3]
+                if fuse_residuals:
+                    x = blend((x, None), (cache[3], skip_gate_out))
+                else:
+                    x = x + skip_gate_out * cache[3]
             elif i in NO_ATTN_LAYERS:
-                # No attention sublayer: keep the residual scaling and the x0 / bigram injections.
-                x = self._inject(i, scale(resid_lambdas_attn[i], x), x0, x0_bigram, x0_gates, bigram_gates)
+                # The compact network keeps the skip, hint and cache positions,
+                # with no residual update for an absent sublayer.
+                if not TRACK2:
+                    x = self._inject(i, scale(resid_lambdas_attn[i], x), x0, x0_bigram, x0_gates, bigram_gates)
             else:
                 ve_gate_head = None  # norm(attn input)[..., :VALUE_EMBED_GATE_CHANNELS], on VALUE_EMBED_GATE_LAYERS
                 if late_attn_in is not None:
@@ -678,7 +695,11 @@ class GPT(nn.Module):
                 else:
                     attn_in = cache.get(7, x)
                     if i in VALUE_EMBED_GATE_LAYERS:
-                        attn_in_normed, ve_gate_head = rms_norm_with_head(attn_in, VALUE_EMBED_GATE_CHANNELS)
+                        if fuse_residuals:
+                            attn_in_normed = F.rms_norm(attn_in, (attn_in.size(-1),), eps=torch.finfo(torch.float32).eps)
+                            ve_gate_head = attn_in_normed[..., :VALUE_EMBED_GATE_CHANNELS]
+                        else:
+                            attn_in_normed, ve_gate_head = rms_norm_with_head(attn_in, VALUE_EMBED_GATE_CHANNELS)
                     else:
                         attn_in_normed = norm(attn_in)
                     attn_x_f8 = None
@@ -695,9 +716,13 @@ class GPT(nn.Module):
                 if i == self.num_layers - 1:
                     cache[9] = x
                     mu = self.forward_mudd(x, id=0, num_coef=LAST_LAYER_MUDD_COEFS)
-                    v_mudd = mu[0] * cache[0] + mu[1] * cache[7] + mu[2] * x
+                    if fuse_residuals:
+                        v_mudd = blend((cache[0], mu[0]), (cache[7], mu[1]), (x, mu[2]))
+                        x = blend((x, 1 + mu[5]), (cache[0], mu[3]), (cache[7], mu[4]))
+                    else:
+                        v_mudd = mu[0] * cache[0] + mu[1] * cache[7] + mu[2] * x
+                        x = (1 + mu[5]) * x + mu[3] * cache[0] + mu[4] * cache[7]
                     v_mudd = v_mudd.view(B, T, self.num_heads, self.head_dim)
-                    x = (1 + mu[5]) * x + mu[3] * cache[0] + mu[4] * cache[7]
                     ve_gate = torch.cat([mu[6], mu[7]], dim=-1).repeat_interleave(
                         self.num_heads // 2, dim=-1
                     ).unsqueeze(-1)
@@ -735,18 +760,30 @@ class GPT(nn.Module):
                 attn_out = self.attn[str(i)](attn_in_normed, attn_args, qk_w, v_w, o_w, qkv_fp8)
 
                 if mu is not None:
-                    x = mu[8] * x + mu[9] * attn_out + mu[10] * cache[0]
-                    x[..., :self.ngram_dim] = x[..., :self.ngram_dim] + mu[11] * x0_bigram
+                    if fuse_residuals:
+                        x = blend((x, mu[8]), (attn_out, mu[9]), (cache[0], mu[10]))
+                    else:
+                        x = mu[8] * x + mu[9] * attn_out + mu[10] * cache[0]
+                    if x0_bigram is not None:
+                        x[..., :self.ngram_dim] = x[..., :self.ngram_dim] + mu[11] * x0_bigram
+                elif fuse_residuals:
+                    terms = [(x, resid_lambdas_attn[i]), (attn_out, None)]
+                    if i in X0_INJECT_LAYERS:
+                        terms.append((x0, x0_gates[i]))
+                    x = blend(*terms)
                 else:
                     x = scale(resid_lambdas_attn[i], x) + attn_out  # attn_out carries post_lambdas_attn[i]
                     x = self._inject(i, x, x0, x0_bigram, x0_gates, bigram_gates)
 
             # process mlp
             if i in NO_MLP_LAYERS:
-                x = scale(resid_lambdas_mlp[i], x)
+                if not TRACK2:
+                    x = scale(resid_lambdas_mlp[i], x)
                 if i in CACHE_LAYERS:
                     cache[i] = x
                 continue
+            slot = MLP_LAYERS.index(i) if TRACK2 else i
+            c_fc, c_proj = mlp_fcs[slot], mlp_projs[slot]
             mlp_in = norm(x)
             # fp8 only: the post-lambda is folded into the down-projection scale, so the MLP output
             # already carries it. Not on the MUDD layer, whose post-lambda mu[13] is per-token.
@@ -754,17 +791,20 @@ class GPT(nn.Module):
             if use_fp8:
                 # One quantize of the input, shared with the parallel MLP.
                 x_f8 = quantize_dual_layout_fused(mlp_in.detach().view(-1, mlp_in.size(-1)), self._mlp_x_scale, fmt=torch.float8_e4m3fn)
-                fp8_args = self._mlp_fp8_args(i, mlp_up_f8[i], x_f8, fold_p)
+                fp8_args = self._mlp_fp8_args(slot, mlp_up_f8[slot], x_f8, fold_p)
             else:
                 fp8_args = None
             mlp_out = self._mlp(mlp_in, c_fc, c_proj, fp8_args)
-            if mu is not None:
+            if fuse_residuals:
+                r, p = (mu[12], mu[13]) if mu is not None else (resid_lambdas_mlp[i], post_lambdas_mlp[i])
+                x = blend((x, r), (mlp_out, None if fold_p is not None else p))
+            elif mu is not None:
                 x = mu[12] * x + mu[13] * mlp_out
             elif fold_p is not None:
                 x = scale(resid_lambdas_mlp[i], x) + mlp_out
             else:
                 x = scale_add(resid_lambdas_mlp[i], x, post_lambdas_mlp[i], mlp_out)
-            if i == PARALLEL_MLP_LAYER:
+            if not TRACK2 and i == PARALLEL_MLP_LAYER:
                 # Same input and the same post-lambda as the layer's own MLP.
                 k = PARALLEL_MLP_SLOT
                 parallel_args = self._mlp_fp8_args(k, mlp_up_f8[k], x_f8, fold_p) if use_fp8 else None
@@ -778,17 +818,21 @@ class GPT(nn.Module):
         # coefficient plus a per-channel-group delta. The last two are the final layer's MLP input and
         # its attention input, norm(cache[7]).
         assert late_attn_in is not None, "norm(cache[7]) is not bound at loop exit"
-        sources = [
-            cache[0], cache[7], cache[9], ve[1][None].to(dtype=x.dtype), cache[3],
-            ve[2][None].to(dtype=x.dtype), ve[10][None].to(dtype=x.dtype), ve[8][None].to(dtype=x.dtype),
-            mlp_in, late_attn_in[0],
-        ]
+        sources = [cache[0], cache[7], cache[9]]
+        if not TRACK2:
+            sources.extend([
+                ve[1][None].to(dtype=x.dtype), cache[3], ve[2][None].to(dtype=x.dtype),
+                ve[10][None].to(dtype=x.dtype), ve[8][None].to(dtype=x.dtype), mlp_in, late_attn_in[0],
+            ])
         mu, deltas = self.forward_mudd_grouped(x, id=1, num_coef=len(sources))
-        grouped = lambda t: t.unflatten(-1, (MUDD_GROUPS, -1))  # (B, T, D) -> (B, T, G, D/G)
-        mixed = grouped(x)
-        for k, src in enumerate(sources):
-            mixed = mixed + (mu[k] + deltas[..., k, :]).unsqueeze(-1) * grouped(src)
-        x = mixed.flatten(-2)
+        if fuse_residuals:
+            x = blend((x, None), *zip(sources, mu), delta=deltas)
+        else:
+            grouped = lambda t: t.unflatten(-1, (MUDD_GROUPS, -1))
+            mixed = grouped(x)
+            for k, src in enumerate(sources):
+                mixed = mixed + (mu[k] + deltas[..., k, :]).unsqueeze(-1) * grouped(src)
+            x = mixed.flatten(-2)
 
         cells = bias = None
         if hints is not None:
@@ -807,33 +851,59 @@ class GPT(nn.Module):
         """
         # @Grad62304977 added tanh softcapping following Gemma 2 paper, @KoszarskyB reduced it from 30 to 15
         # @YouJiacheng shifted it by +15 (2*sigmoid(2*x)=tanh(x)+1). @classiclarryd updated to 23*sigmoid((logits+5)/7.5)
+        prior = self.prior.args(input_seq, sampled_loss) if self.training and self.prior is not None else None
         if self.training and sampled_loss is not None:
             # Targets and prefix targets arrive as positions in the candidate set, built on the host.
             n = target_seq.size(0)
             loss_per_token = SampledSoftcappedCrossEntropy.apply(
                 x.view(-1, x.size(-1)), mtp_weights, sampled_loss.target_pos[:n], sampled_loss.prefix_pos[:n],
                 prefix_weight, self.lm_head.weight, sampled_loss.rows, sampled_loss.rows_t, sampled_loss.vocab_pos,
-                self.lm_head.x_s, self.lm_head.w_s, self.lm_head.grad_s, hint_ids, cells, bias,
+                self.lm_head.x_s, self.lm_head.w_s, self.lm_head.grad_s, hint_ids, cells, bias, prior,
             )
         elif self.training:
             prefix_target_seq = self.prefix_table[target_seq]
             loss_per_token = FusedSoftcappedCrossEntropy.apply(
                 x.view(-1, x.size(-1)), target_seq, mtp_weights, prefix_target_seq, prefix_weight,
                 self.lm_head.weight, self._lm_head_f8_col, self._lm_head_f8_row,
-                self.lm_head.x_s, self.lm_head.w_s, self.lm_head.grad_s, hint_ids, cells, bias,
+                self.lm_head.x_s, self.lm_head.w_s, self.lm_head.grad_s, hint_ids, cells, bias, prior,
             )
         else:
             # Every step is row-local, so slabs of EVAL_CE_SLAB_ROWS rows give the same per-token losses
             # as one pass; only the [rows, vocab] logit block shrinks.
             x = x.view(-1, x.size(-1))
-            shifts = torch.arange(8, dtype=torch.uint8, device=x.device)
+            if self.prior is not None:
+                rows = (input_seq, *self.prior.context(input_seq))
+                if bias is not None:
+                    bias = self.hints.eval_bias()
+            else:
+                shifts = torch.arange(8, dtype=torch.uint8, device=x.device)
+            fp8_eval = self.prior is not None and not torch.is_grad_enabled()
+            if fp8_eval:
+                # The final optimizer step can change the shipped head after
+                # its last training refresh. Quantize those weights afresh.
+                quantize_lm_head_dual(self.lm_head.weight, self._lm_head_f8_row, self._lm_head_f8_col,
+                                      self._lm_head_inv_w_s)
+                sx = x.new_full((), self.lm_head.x_s, dtype=torch.float32)
+                sw = x.new_full((), self.lm_head.w_s, dtype=torch.float32)
             slab_losses = []
             for lo in range(0, x.size(0), EVAL_CE_SLAB_ROWS):
                 hi = min(lo + EVAL_CE_SLAB_ROWS, x.size(0))
-                # The softcap runs in bf16 and upcasts after, as record #360.
-                raw = self.lm_head(x[lo:hi])
+                if fp8_eval:
+                    block = (x[lo:hi] / self.lm_head.x_s).to(torch.float8_e4m3fn)
+                    raw = torch._scaled_mm(block, self._lm_head_f8_col, scale_a=sx, scale_b=sw,
+                                           out_dtype=torch.float8_e4m3fn, use_fast_accum=True)
+                else:
+                    raw = self.lm_head(x[lo:hi])
                 if bias is not None:
-                    shift_logits(raw, hint_ids[lo:hi], cells[lo:hi], bias, None)
+                    unigram = self.prior.unigram[0] if self.prior is not None else None
+                    shift_logits(raw, hint_ids[lo:hi], cells[lo:hi], bias, None, unigram)
+                if self.prior is not None:
+                    ids = tuple(t[lo:hi] for t in rows)
+                    cls = cells[lo:hi] if cells is not None else None
+                    slab_losses.append(eval_ce(raw, target_seq[lo:hi], self.canon_mask, self.prior, ids, cls))
+                    del raw  # release the slab before allocating the next projection
+                    continue
+                # The record #360 path softcaps in bf16 and then upcasts.
                 logits = (23 * torch.sigmoid((raw + 5) / 7.5)).float()
                 # Drop the tokens the tokenizer would never emit after input_seq. -60 is well below
                 # the 0..23 the softcap leaves, so a dropped token contributes nothing to the softmax.
@@ -913,6 +983,13 @@ class GPT(nn.Module):
         scale_buf.copy_(torch.where(a > 0, new, scale_buf))
         amax_buf.zero_()
 
+    @torch.no_grad()
+    def initialize_context_embeddings(self):
+        rows = self.prior.project(self.lm_head.weight.T)
+        self.embed.weight.copy_(rows)
+        self.lm_head.weight.copy_(rows.T)
+        quantize_lm_head_dual(self.lm_head.weight, self._lm_head_f8_row, self._lm_head_f8_col, self._lm_head_inv_w_s)
+
     def quantize_mlp_fp8(self, refresh_lm: bool):
         """Refresh the FP8 MLP weight caches and scales, and (if `refresh_lm`) the fp8 lm_head copies.
 
@@ -945,13 +1022,15 @@ class GPT(nn.Module):
         self._refresh_delayed_scale(self._mlp_post_amax, self._mlp_post_scales, FP8_POST_HEADROOM / e4m3_max, 1e-6)
         self._refresh_delayed_scale(self._mlp_dpre_amax, self._mlp_dpre_scales, FP8_DPRE_HEADROOM / e5m2_max, 1e-12)
 
-        # Post-lambda folded into the down-projection scale: slot k folds layer k's post-lambda
-        # (bf16-rounded, as the forward uses it); the
-        # parallel slot folds its layer's. The last layer's slot never folds (its post-lambda is
-        # mu[13]), so its entry stays 1.
+        # Fold the BF16 residual coefficient into each active down-projection
+        # scale. The last layer uses a dynamic coefficient, so leave it at one.
         post_lambdas = self.post_lambdas[:, 1].bfloat16().float()
-        self._mlp_fold_p[:NUM_LAYERS - 1].copy_(post_lambdas[:NUM_LAYERS - 1])
-        self._mlp_fold_p[PARALLEL_MLP_SLOT].copy_(post_lambdas[PARALLEL_MLP_LAYER])
+        if TRACK2:
+            for slot, layer in enumerate(MLP_LAYERS[:-1]):
+                self._mlp_fold_p[slot].copy_(post_lambdas[layer])
+        else:
+            self._mlp_fold_p[:NUM_LAYERS - 1].copy_(post_lambdas[:NUM_LAYERS - 1])
+            self._mlp_fold_p[PARALLEL_MLP_SLOT].copy_(post_lambdas[PARALLEL_MLP_LAYER])
         torch.mul(self._mlp_down_scales, self._mlp_fold_p, out=self._mlp_down_scales_folded)
         torch.mul(self._mlp_dq_bwd, self._mlp_fold_p, out=self._mlp_dq_bwd_folded)
 

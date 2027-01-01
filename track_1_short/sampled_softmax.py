@@ -73,6 +73,7 @@ def candidate_count_at(schedule: TrainingSchedule, step: int) -> int:
 @dataclass(slots=True)
 class SampledLoss:
     """What the training loss reads to run over a candidate set; one object per P, reused every step."""
+    candidates: Tensor  # (P,) column -> vocabulary ID, on device
     rows: Tensor        # (P, D) e4m3: lm_head rows of the candidates, ascending class id
     rows_t: Tensor      # (D, P) e4m3: the same rows transposed, the backward's operand
     target_pos: Tensor  # (T_max,) int64: position in C of each token's target (first T rows are live)
@@ -174,7 +175,7 @@ class SampledSoftmax:
         # A (D, P) slice of a wider slab is not a valid _scaled_mm operand, so each P has its own pair.
         e4m3 = torch.float8_e4m3fn
         self.loss_inputs = {
-            p: SampledLoss(rows=torch.zeros(p, model_dim, dtype=e4m3, device=device),
+            p: SampledLoss(candidates=self.candidates[:p], rows=torch.zeros(p, model_dim, dtype=e4m3, device=device),
                            rows_t=torch.zeros(model_dim, p, dtype=e4m3, device=device),
                            target_pos=target_pos, prefix_pos=prefix_pos, vocab_pos=vocab_pos)
             for p in p_values

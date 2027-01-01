@@ -23,7 +23,8 @@ class ShortScheduleTest(unittest.TestCase):
                 self.assertEqual(acc.rate(step, steps), expected)
 
     def test_window_crossing_period_change(self):
-        steps = 544
+        # Keep the transition inside the averaging window for every preset.
+        steps = NGRAM_ADAM_PERIOD4_START + min(208, tail.VALUE_EMBED_AVG_WINDOW // 2)
         acc = self.value_accumulator(steps)
         start = NGRAM_ADAM_PERIOD4_START
         self.assertLess(steps - acc.window, start - 4)

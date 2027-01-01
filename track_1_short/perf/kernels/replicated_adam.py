@@ -23,17 +23,21 @@ def _fused_adam_kernel(P, G, EA, ES, SEG, SC, n_elements, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     m = offs < n_elements
-    base = tl.load(SEG + offs, mask=m, other=0) * 8
-    b1 = tl.load(SC + base + 0, mask=m, other=0.0)
-    a1 = tl.load(SC + base + 1, mask=m, other=0.0)
-    b2 = tl.load(SC + base + 2, mask=m, other=0.0)
-    a2 = tl.load(SC + base + 3, mask=m, other=0.0)
-    eps = tl.load(SC + base + 4, mask=m, other=0.0)
-    step_size = tl.load(SC + base + 5, mask=m, other=0.0)
-    wd = tl.load(SC + base + 6, mask=m, other=0.0)
-    active = tl.load(SC + base + 7, mask=m, other=0.0)
-    # An inactive segment (no gradient this step) is skipped whole, moments included.
-    m = m & (active != 0.0)
+    if SEG is None:
+        # A dense shard belongs to a single parameter.
+        b1, a1, b2, a2, eps, step_size, wd = SC
+    else:
+        base = tl.load(SEG + offs, mask=m, other=0) * 8
+        b1 = tl.load(SC + base + 0, mask=m, other=0.0)
+        a1 = tl.load(SC + base + 1, mask=m, other=0.0)
+        b2 = tl.load(SC + base + 2, mask=m, other=0.0)
+        a2 = tl.load(SC + base + 3, mask=m, other=0.0)
+        eps = tl.load(SC + base + 4, mask=m, other=0.0)
+        step_size = tl.load(SC + base + 5, mask=m, other=0.0)
+        wd = tl.load(SC + base + 6, mask=m, other=0.0)
+        active = tl.load(SC + base + 7, mask=m, other=0.0)
+        # An inactive segment (no gradient this step) is skipped whole, moments included.
+        m = m & (active != 0.0)
     g = tl.load(G + offs, mask=m, other=0.0).to(tl.float32)
     ea = tl.load(EA + offs, mask=m, other=0.0)
     es = tl.load(ES + offs, mask=m, other=0.0)
@@ -49,9 +53,11 @@ def _fused_adam_kernel(P, G, EA, ES, SEG, SC, n_elements, BLOCK: tl.constexpr):
 
 
 def fused_adam_(param: torch.Tensor, grad: torch.Tensor, exp_avg: torch.Tensor, exp_avg_sq: torch.Tensor,
-                segment: torch.Tensor, scalars: torch.Tensor) -> None:
+                segment: torch.Tensor | None, scalars: torch.Tensor | tuple[float, ...]) -> None:
     """In place over flat buffers: param/grad (same dtype), fp32 moments, int32 segment per element,
-    scalars [segments, len(SCALAR_COLUMNS)] fp32 on the device."""
+    scalars [segments, len(SCALAR_COLUMNS)] fp32 on the device. For a single
+    sharded parameter omit the segment IDs and pass seven scalar arguments.
+    All elements of that shard are active."""
     n = param.numel()
     _fused_adam_kernel[(triton.cdiv(n, BLOCK),)](param, grad, exp_avg, exp_avg_sq, segment, scalars, n,
                                                  BLOCK=BLOCK, num_warps=4)

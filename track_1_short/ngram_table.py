@@ -44,7 +44,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from track_1_short.config import MODEL_DIM, USE_HINTS
+from track_1_short.config import MODEL_DIM, TRACK2, USE_HINTS
 from track_1_short.perf.kernels.ngram_adam import adam_rows_, bring_rows_current, claim_rows
 from track_1_short.perf.kernels.row_scatter import scatter_add_rows
 from track_1_short.sharded_rows import RowOwners, RowPull, all_to_all_rows
@@ -76,7 +76,8 @@ NGRAM_ADAM_BETA2 = 0.95
 # From this step the table updates every 4th step instead of every 2nd (record #360). One event then
 # stands for two: beta2 is squared, so the second moment decays at the same rate per step, and the
 # weight-decay multiplier doubles.
-NGRAM_ADAM_PERIOD4_START = 152 if USE_HINTS else 336
+# Track 2 has only the narrow value embedding table. Reduce it every fourth step.
+NGRAM_ADAM_PERIOD4_START = 0 if TRACK2 else (152 if USE_HINTS else 336)
 NGRAM_WD_MUL_PERIOD4 = 10.0
 # The longest cycle, in steps: the cache holds one cycle's rows (two per token per step).
 MAX_CYCLE_STEPS = 4

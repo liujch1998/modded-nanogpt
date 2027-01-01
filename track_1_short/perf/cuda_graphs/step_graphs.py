@@ -85,14 +85,14 @@ class CapturedStep:
     key: StepGraphKey
     static: StaticInputs
     cfg: ForwardScheduleConfig          # the key's config, reading static.mtp_weights / prefix_weight
-    ngram_sink: Tensor                  # the zeros leaf the forward adds to the n-gram rows
+    ngram_sink: Tensor | None           # the zeros leaf the forward adds to the n-gram rows
     attn_scales: tuple[float, ...]      # YaRN attention scales the compiled forward baked
     forward: torch.cuda.CUDAGraph
     backward: torch.cuda.CUDAGraph
     loss: Tensor                        # forward output (pool memory)
     anvil_grads: list[tuple[nn.Parameter, Tensor]]
     adam_grads: list[tuple[nn.Parameter, Tensor, Tensor]]  # (param, graph output, persistent accumulator)
-    ngram_grad: Tensor                  # backward output: the sink's gradient [2T, NGRAM_DIM]
+    ngram_grad: Tensor | None           # backward output: the sink's gradient [2T, NGRAM_DIM]
 
 
 def live_key(batch: Batch, cfg: ForwardScheduleConfig) -> StepGraphKey:
@@ -112,7 +112,7 @@ class StepGraphs:
     training step, warmup and timed: forward(), then backward(), then hold_ngram_grad()."""
 
     def __init__(self, model: nn.Module, optimizer: AnvilAndAdam, step_keys: list[StepGraphKey],
-                 ngram_table: NgramTable, value_embeds: ValueEmbedPull, max_step_tokens: int,
+                 ngram_table: NgramTable | None, value_embeds: ValueEmbedPull, max_step_tokens: int,
                  device: torch.device):
         self.model = model  # the compiled GPT
         self.params = list(optimizer.param_cfgs)
@@ -131,7 +131,7 @@ class StepGraphs:
         # n-gram sink gradients held until the update event: slot i holds pending entry i of the cycle.
         # Flat, sized for the largest step; each key views its own [2T, NGRAM_DIM] prefix.
         self.ngram_grad_ring = [torch.empty(2 * max_step_tokens * NGRAM_DIM, dtype=torch.bfloat16, device=device)
-                                for _ in range(MAX_CYCLE_STEPS)]
+                                for _ in range(MAX_CYCLE_STEPS if ngram_table is not None else 0)]
         self.current: CapturedStep | None = None
 
     def _attn_scales(self) -> tuple[float, ...]:
@@ -173,7 +173,7 @@ class StepGraphs:
             self._self_check(cs)
         self.current = cs
 
-    def backward(self) -> Tensor:
+    def backward(self) -> Tensor | None:
         """Replay the backward and set p.grad as loss.backward() would; returns the n-gram sink gradient."""
         cs = self.current
         cs.backward.replay()
@@ -206,11 +206,12 @@ class StepGraphs:
         cs = CapturedStep(
             key=key, static=static,
             cfg=dataclasses.replace(cfg, mtp_weights=static.mtp_weights, prefix_weight=static.prefix_weight),
-            ngram_sink=self.ngram_table.grad_sink(key.tokens), attn_scales=self._attn_scales(),
+            ngram_sink=self.ngram_table.grad_sink(key.tokens) if self.ngram_table is not None else None,
+            attn_scales=self._attn_scales(),
             forward=torch.cuda.CUDAGraph(), backward=torch.cuda.CUDAGraph(), loss=None,
             anvil_grads=[], adam_grads=[], ngram_grad=None,
         )
-        leaves = self.params + [cs.ngram_sink]
+        leaves = self.params if cs.ngram_sink is None else self.params + [cs.ngram_sink]
         # The warm iterations add into value_embeds' gradient buffer and the fp8 amax buffers: harmless,
         # the post-warmup reset clears both.
         self.stream.wait_stream(torch.cuda.current_stream())
@@ -236,7 +237,8 @@ class StepGraphs:
                 if p not in self.adam_accumulators:  # shared by every key: the gradient's shape is the parameter's
                     self.adam_accumulators[p] = torch.empty_like(grad)
                 cs.adam_grads.append((p, grad, self.adam_accumulators[p]))
-        cs.ngram_grad = grads[-1]
+        if cs.ngram_sink is not None:
+            cs.ngram_grad = grads[-1]
         self.captured[key] = cs
         self.unchecked.add(key)
         return cs
@@ -263,8 +265,9 @@ class StepGraphs:
         """(role, tensor) for every tensor the step graphs bake that the model's parameters and buffers do
         not cover. Tensors other objects own are read from their owners, live, so a rebind shows up."""
         yield "value_embeds.grad_accum", self.value_embeds.grad_accum
-        for tokens, sink in self.ngram_table.sinks.items():
-            yield f"ngram_table.sinks[{tokens}]", sink
+        if self.ngram_table is not None:
+            for tokens, sink in self.ngram_table.sinks.items():
+                yield f"ngram_table.sinks[{tokens}]", sink
         for i, slot in enumerate(self.ngram_grad_ring):
             yield f"ngram_grad_ring[{i}]", slot
         for cs in self.captured.values():

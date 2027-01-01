@@ -108,6 +108,8 @@ Official records are timed on 8 NVIDIA H100 GPUs from https://app.primeintellect
 
 See the [50-step recipe](docs/BEST_RECIPE.md) and its
 [experiment history](docs/EVOLUTION_HISTORY.md) for the 3.28 target.
+The separate [Track 2 recipe](docs/BEST_RECIPE.md#optimized-track-2-recipe) targets 2.92.
+The three configurations below cover Track 1.
 
 The standard run opens no retrieval index. After the usual setup, choose a recipe with
 
@@ -434,8 +436,20 @@ The target loss for this track is lowered from 3.28 to 2.92, as per Andrej Karpa
 This baseline generates a model with performance similar to the original GPT-2 Medium, whereas the first track's baseline generates a model on par with GPT-2 Small.
 All other rules remain the same.
 
-See the [230-step infgram results](docs/BEST_RECIPE.md#track-2-results) for the comparison
-with stock Medium and the limits of using an index that overlaps validation.
+The optional [56-step infgram recipe](docs/BEST_RECIPE.md#optimized-track-2-recipe)
+uses a 256-wide transformer and index-derived priors. For one run with a local reversed
+100B GPT-2 index and eight H100s, start from the setup above and run
+
+```bash
+env -u INFGRAM_LINK_CACHE -u NUM_SCHEDULED_ITERATIONS -u INFGRAM_THREADS \
+  INFGRAM_EMB=1 INFGRAM_RECIPE=track2 TRACK2_EAGER=1 TRAIN_SEED=42 \
+  INFGRAM_INDEX="$HOME/v5_fineweb_100b_gpt2" bash run.sh
+```
+
+This mode needs the 670.40 GiB index resident in host memory. The [cached setup](docs/BEST_RECIPE.md#run-the-optimized-recipe)
+uses another 612.28 GiB to accelerate lookups. The [230-step baseline and overlap audit](docs/BEST_RECIPE.md#track-2-results)
+compare the earlier recipe with stock Medium. The index includes most of the validation text,
+so neither infgram result establishes a held-out record.
 
 > Note: `torch._inductor.config.coordinate_descent_tuning` is turned on after the record 6 (*).
 

@@ -3,7 +3,7 @@
 The main thread owns all dataset staging slots and all collectives. Training has an ordered
 copy queue. A separate reader drives the same validation loader using CPU tensors, submitting
 at most a few segment jobs at a time to the shared lookup pool. Waiting for a validation
-result never blocks the training copy queue. Only the ID copies use the extra CUDA stream.
+result never blocks the training copy queue. Track 2 also compacts secondary votes on the copy stream.
 """
 from collections import deque
 import threading
@@ -65,6 +65,16 @@ class InfgramTransfers:
                  validation_depth: int = 1):
         self.validation_depth = validation_depth
         self.stream = torch.cuda.Stream(device=device)
+        self.votes = None
+        if isinstance(workers, NativePool) and workers.raw_votes:
+            from track_1_short.perf.kernels.infgram_votes import VoteCounter
+            self.votes = VoteCounter()
+            with torch.cuda.stream(self.stream):
+                self.votes(torch.full((1, workers.columns), -1, device=device, dtype=torch.int32))
+                # Prime the upload stream's allocator with empty memory for the
+                # pending validation IDs, the raw votes and the training queue.
+                workspace = torch.empty(1536 << 20, dtype=torch.uint8, device=device)
+                del workspace
         # Native workers manage their own priority queue. Limit the fallback
         # executor's outstanding validation work before it enters the FIFO.
         self.validation_pool = (workers if isinstance(workers, NativePool) else
@@ -83,6 +93,8 @@ class InfgramTransfers:
         host = pending.result()
         with torch.cuda.stream(self.stream):
             ids = host.to(self.stream.device, non_blocking=True)
+            if self.votes is not None:
+                ids = self.votes(ids)
             return _Uploaded(ids, self.stream.record_event())
 
     def submit(self, pending: PendingLookup | Request) -> _Queued:

@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 import torch
 
-from track_1_short.config import BLOCK_SIZE, HINTS_100B, USE_HINTS, VIRTUAL_SEQ_CAP
+from track_1_short.config import BLOCK_SIZE, HINTS_100B, TRACK2, USE_HINTS, VIRTUAL_SEQ_CAP
 from track_1_short.model.gpt import ForwardScheduleConfig
 from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
 from track_1_short.optim.anvil import RAIL_ENGAGE_STEP, RAIL_FAST_BETA, RAIL_FAST_WEIGHT, AnvilAndAdam, AnvilBank
@@ -100,6 +100,28 @@ class TrainingManager():
             self.param_table["qk_bank"].update(lr_mul=1.22, wd_mul=1.22)
             for label in ("mudd_w1", "mudd_gate_w1"):
                 self.param_table[label]["lr_mul"] *= 2
+
+        if TRACK2:
+            # For short runs the attention weights need to move faster than the MLPs.
+            # Keep the tied token vectors and value embeddings near initialization.
+            self.param_table["hints.bias"]["lr_mul"] = 20.0
+            for label, cfg in self.param_table.items():
+                if label in ("lm_head", "embed"):
+                    scale = 0.324
+                elif label == "value_embeds":
+                    scale = 0.2875
+                elif cfg["optim"] == "anvil":
+                    scale = 1.105 if label == "mlp_bank" else 2.08
+                    cfg["wd_mul"] = cfg.get("wd_mul", 1.) * 1.5
+                elif label.startswith("hints."):
+                    scale = 1.0 if label == "hints.bias" else 2.3
+                else:
+                    scale = 1.15
+                cfg["lr_mul"] = 1.1 * scale * cfg.get("lr_mul", 1.)
+                if cfg["optim"] == "adam" and label != "value_embeds":
+                    # Shorten the moment windows. The value embeddings
+                    # already have their own four-step update schedule.
+                    cfg["adam_betas"] = tuple(b * b for b in cfg["adam_betas"])
 
         self.scatter_order = [
             "qk_bank", "vo_bank", "mlp_bank",

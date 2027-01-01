@@ -23,6 +23,7 @@ import triton.language as tl
 from triton.runtime.errors import OutOfResources
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+from track_1_short.config import TRACK2_EAGER
 from track_1_short.perf.kernels.transpose import transpose_copy
 
 # Weight scales lag a step (see quantize_mlp_weights_dual), so they keep 12% headroom.
@@ -168,6 +169,17 @@ def quantize_dual_layout_fused(src: torch.Tensor, scale: torch.Tensor, fmt: torc
     registers, not the stored bf16: one rounding instead of two, so never bit-identical to a
     standalone quantize, but never farther from the exact value."""
     assert src.ndim == 2
+    if TRACK2_EAGER:
+        # Without Inductor, replace the individual casts, scale, clamp and
+        # transpose with one tiled read. Activations use fixed scales.
+        h, d = src.shape
+        row = torch.empty((h, d), device=src.device, dtype=fmt)
+        col = torch.empty((d, h), device=src.device, dtype=fmt)
+        tiles = quantize_weights_dual_ntiles(h, d)
+        _quantize_weights_dual_kernel[(1, tiles)](
+            src, row, col, scale, None, 0, *src.stride(), h, d, triton.cdiv(d, 64), tiles, 64, 64,
+            num_warps=4)
+        return row, col
     lim = 448.0 if fmt == torch.float8_e4m3fn else 57344.0
     row = torch.clamp(src.to(torch.float32) * (1.0 / scale), -lim, lim).to(fmt)
     return row, torch.ops.nanogpt.glue_fp8_t(row)
@@ -189,11 +201,17 @@ def _quantize_weights_dual_kernel(w_ptr, row_ptr, col_ptr, scale_ptr, partial_am
     mask = (offs_h[:, None] < H) & (offs_d[None, :] < D)
     v = tl.load(w_ptr + layer * w_stride_l + offs_h[:, None] * w_stride_h + offs_d[None, :] * w_stride_d, mask=mask, other=0.0).to(tl.float32)
     s = tl.load(scale_ptr + layer)
-    q = tl.maximum(tl.minimum(v / s, 448.0), -448.0).to(tl.float8e4nv)
+    if partial_amax_ptr is None:
+        limit: tl.constexpr = 448.0 if row_ptr.dtype.element_ty == tl.float8e4nv else 57344.0
+        scaled = v * tl.div_rn(1.0, s)
+        q = tl.clamp(scaled, -limit, limit).to(row_ptr.dtype.element_ty)
+    else:
+        q = tl.maximum(tl.minimum(v / s, 448.0), -448.0).to(tl.float8e4nv)
     tl.store(row_ptr + layer * H * D + offs_h[:, None] * D + offs_d[None, :], q, mask=mask)
     mask_t = (offs_d[:, None] < D) & (offs_h[None, :] < H)
     tl.store(col_ptr + layer * H * D + offs_d[:, None] * H + offs_h[None, :], tl.trans(q), mask=mask_t)
-    tl.store(partial_amax_ptr + layer * num_tiles + tile, tl.max(tl.max(tl.abs(v), axis=1), axis=0))
+    if partial_amax_ptr is not None:
+        tl.store(partial_amax_ptr + layer * num_tiles + tile, tl.max(tl.max(tl.abs(v), axis=1), axis=0))
 
 def quantize_weights_dual_ntiles(H: int, D: int) -> int:
     """Partial-amax slots per layer: one per tile of _quantize_weights_dual_kernel's 64x64 grid."""

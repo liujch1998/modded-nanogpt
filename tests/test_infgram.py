@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from track_1_short import data
+from track_1_short.config import HINT_COLUMNS, RECENT_BASE, TRACK2, TRACK2_EAGER
 from track_1_short.infgram import Infgram, NativePool
 
 
@@ -116,6 +117,23 @@ class InfgramTests(unittest.TestCase):
             for x, reference in [(seq, baseline), (edited, expected)]:
                 result = engine.submit(pool, x, [0, len(x)], training=True).result()
                 torch.testing.assert_close(result, reference)
+        # The packed inverse stores the same low bits, including when
+        # separate rank ranges build disjoint entries in one buffer.
+        packed = np.zeros(3 * len(a), dtype=np.uint8)
+        links = np.empty_like(engine._links)
+        middle = len(a) // 2
+        engine.build_links(links, 0, middle, packed)
+        engine.build_links(links, middle, len(a), packed)
+        np.testing.assert_array_equal(packed.reshape(-1, 3), engine._inverse.view("u1").reshape(-1, 4)[:, :3])
+        engine.use_links(links, engine._minima, packed)
+        with NativePool(engine) as pool:
+            for x, reference in [(seq, baseline), (edited, expected)]:
+                result = engine.submit(pool, x, [0, len(x)], training=False).result()
+                torch.testing.assert_close(result, reference)
+        with self.assertRaises(ValueError):
+            engine.use_links(links, engine._minima, packed[:-1])
+        engine.use_links(links, engine._minima, np.full_like(packed, 255))
+        torch.testing.assert_close(engine(seq, [0, len(seq)], training=True), baseline)
         # Out-of-range suggestions must resume normal suffix search.
         wrong = np.full(len(a), 2**32 - 1, dtype=np.uint32)
         engine.use_links(engine._links, engine._minima, wrong)
@@ -167,7 +185,7 @@ class InfgramTests(unittest.TestCase):
         self.assertEqual(len(main), 20)
         self.assertNotIn(200, main)
         self.assertEqual(y[2, 20], 2 * 33 + 32)
-        extra = [v for v in y[2, 28:156].tolist() if v >= 0]
+        extra = [v for v in y[2, 28:RECENT_BASE].tolist() if v >= 0]
         self.assertEqual(len(extra), 32)
         self.assertEqual({v & 65535 for v in extra}, set(range(201, 233)))
         for v in extra:
@@ -190,14 +208,14 @@ class InfgramTests(unittest.TestCase):
         engine = Infgram(self.path, match_info=True, threads=2)
         x = [7, 1, 2, 7, 1, 2]
         y = engine(x, [0, 3, 6], training=True)
-        self.assertEqual(y.shape, (6, 220))
+        self.assertEqual(y.shape, (6, HINT_COLUMNS))
         self.assertTrue(torch.equal(y[:3], y[3:]))
         self.assertEqual(y[2, :21].tolist(), [102] * 20 + [2 * 33 + 1])
-        packed = [v for v in y[2, 28:156].tolist() if v >= 0]
+        packed = [v for v in y[2, 28:RECENT_BASE].tolist() if v >= 0]
         # Each token is stored once, with one or two votes in the key.
         self.assertEqual(len(packed), 2)
         self.assertEqual({v & 65535: v >> 16 for v in packed}, {103: 1538, 104: 1536})
-        self.assertTrue((y[2, 30:156] == -1).all())
+        self.assertTrue((y[2, 30:RECENT_BASE] == -1).all())
 
         links = np.empty(engine.tokens.size * 3, dtype=np.uint8)
         engine.build_links(links, 0, engine.tokens.size)
@@ -210,7 +228,7 @@ class InfgramTests(unittest.TestCase):
         engine = Infgram(self.path, match_info=True, threads=2)
         x = [50256, 1, 2, 1, 4, 5, 2, 4]
         result = engine(x, [0, 5, 8], training=True)
-        packed = result[:, 156:]
+        packed = result[:, RECENT_BASE:]
         self.assertTrue((packed[0] == -1).all())
         self.assertEqual((packed[3, :2] & 65535).tolist(), [1, 2])
         # Token 1 appeared twice and is current. Token 2 appeared once,
@@ -225,6 +243,25 @@ class InfgramTests(unittest.TestCase):
         with NativePool(engine) as workers:
             actual = engine.submit(workers, x, [0, 5, 8], training=False).result()
             torch.testing.assert_close(actual, result)
+
+    @unittest.skipUnless(TRACK2, "Track 2 scans fewer secondary neighbors during training")
+    def test_neighbor_budget_per_request(self):
+        # A long enough prefix with more distinct followers than either
+        # budget, so a dropped training flag changes the extra columns.
+        data = np.array([[65535, 100 + i, 3, 2, 1] for i in range(240)], dtype="<u2").tobytes()
+        ranks = sorted(range(0, len(data), 2), key=lambda i: data[i:])
+        (self.path / "tokenized").write_bytes(data)
+        (self.path / "table").write_bytes(b"".join(i.to_bytes(5, "little") for i in ranks))
+        engine = Infgram(self.path, match_info=True, threads=3)
+        x, bounds = [1, 2, 3], [0, 3]
+        train, val = [engine(x, bounds, training=t) for t in (True, False)]
+        torch.testing.assert_close(train[:, :28], val[:, :28])
+        self.assertFalse(torch.equal(train[-1, 28:RECENT_BASE], val[-1, 28:RECENT_BASE]))
+        with NativePool(engine) as native, ThreadPoolExecutor(2) as threaded:
+            for pool in (native, threaded):
+                a, b = [engine.submit(pool, x, bounds, training=t) for t in (True, False)]
+                torch.testing.assert_close(b.result(), val)
+                torch.testing.assert_close(a.result(), train)
 
     def test_native_queue(self):
         # Concurrent train and validation submissions share a single segment
@@ -269,7 +306,10 @@ class InfgramTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(Infgram.from_env())
             os.environ.update(INFGRAM_EMB="1", INFGRAM_INDEX=str(self.path))
-            self.assertEqual(Infgram.from_env().threads, 24)
+            expected = 16 if TRACK2_EAGER else (10 if TRACK2 else 24)
+            self.assertEqual(Infgram.from_env().threads, expected)
+            os.environ["INFGRAM_LINK_CACHE"] = str(self.path)
+            self.assertEqual(Infgram.from_env().threads, 10 if TRACK2 else 24)
             os.environ["INFGRAM_THREADS"] = "2"
             engine = Infgram.from_env()
             self.assertEqual(engine.threads, 2)
@@ -384,12 +424,12 @@ class InfgramTests(unittest.TestCase):
         started, release = Event(), Event()
         segment = engine._segment
 
-        def block_longest(ids, output, method, begin, end):
+        def block_longest(ids, output, method, begin, end, training):
             if end - begin == 4:
                 started.set()
                 if not release.wait(5):
                     raise TimeoutError("next batch did not start")
-            segment(ids, output, method, begin, end)
+            segment(ids, output, method, begin, end, training)
 
         engine._segment = block_longest
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -552,6 +592,7 @@ class InfgramTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Truncated"):
                 data._load_data_shard(file)
 
+    @patch.object(data, "HINTS_100B", False)
     def test_partial_document_scan_cannot_truncate_a_batch(self):
         release, waiting = Event(), Event()
 

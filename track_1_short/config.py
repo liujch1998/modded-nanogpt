@@ -1,6 +1,7 @@
 """Run configuration: hyperparameters and the training-stage table.
 
-The run's own environment variables (DATA_PATH, NUM_SCHEDULED_ITERATIONS, TRAIN_SEED, INFGRAM_RECIPE) are read here.
+The run's own environment variables (DATA_PATH, NUM_SCHEDULED_ITERATIONS, TRAIN_SEED,
+INFGRAM_RECIPE, TRACK2_EAGER) are read here.
 The others: torchrun's RANK / LOCAL_RANK / WORLD_SIZE (distributed.py; train_gpt.py also reads
 LOCAL_RANK), PYTORCH_ALLOC_CONF (set by train_gpt.py), and CUDA_HOME (perf/kernels/cross_entropy.py,
 for the CE kernel's CUDA headers).
@@ -17,12 +18,36 @@ from dataclasses import dataclass
 # The hint preset uses a smaller transformer and a constant batch, following
 # https://github.com/KellerJordan/modded-nanogpt/pull/367.
 INFGRAM_RECIPE = os.getenv("INFGRAM_RECIPE", "mean")
-if INFGRAM_RECIPE not in ("mean", "hints", "hints100b"):
-    raise ValueError("INFGRAM_RECIPE must be 'mean', 'hints' or 'hints100b'")
-HINTS_100B = INFGRAM_RECIPE == "hints100b"
-USE_HINTS = INFGRAM_RECIPE in ("hints", "hints100b")
+if INFGRAM_RECIPE not in ("mean", "hints", "hints100b", "track2"):
+    raise ValueError("INFGRAM_RECIPE must be 'mean', 'hints', 'hints100b' or 'track2'")
+TRACK2 = INFGRAM_RECIPE == "track2"
+# Direct CUDA graph capture avoids Inductor startup for one-off Track 2 runs.
+TRACK2_EAGER = TRACK2 and os.getenv("TRACK2_EAGER", "0") == "1"
+HINTS_100B = TRACK2 or INFGRAM_RECIPE == "hints100b"
+USE_HINTS = HINTS_100B or INFGRAM_RECIPE == "hints"
 MODEL_DIM = 256 if HINTS_100B else (512 if USE_HINTS else 768)
 DEFAULT_SCHEDULED_ITERATIONS = 46 if HINTS_100B else (580 if USE_HINTS else 1122)
+if TRACK2:
+    DEFAULT_SCHEDULED_ITERATIONS = 52
+
+# The native and GPU lookups share a layout. After the method-5 IDs,
+# keep eight fields for metadata and local votes, then the two lists.
+NEIGHBORS = 96 if TRACK2 else 128
+RECENT_SIZE = 32 if TRACK2 else 64
+RECENT_BASE = 28 + NEIGHBORS
+HINT_COLUMNS = RECENT_BASE + RECENT_SIZE
+
+
+def training_seeds(value: str | None, track2: bool) -> tuple[int | None, ...]:
+    """Allow a list for Track 2 to amortize warmup across independent initializations."""
+    if value is None:
+        return (None,)
+    if track2:
+        return tuple(int(seed) for seed in value.split(","))
+    return (int(value),)
+
+
+TRAINING_SEEDS = training_seeds(os.getenv("TRAIN_SEED"), TRACK2)
 
 
 @dataclass(slots=True)
@@ -46,8 +71,8 @@ class Hyperparameters:
     val_loss_every: int = 0
     save_checkpoint: bool = False
     run_evals: bool = False  # run additional evaluations after training is completed
-    # reproducibility: unset means a random init; any integer (0 included) seeds it
-    train_seed: int | None = int(os.environ["TRAIN_SEED"]) if "TRAIN_SEED" in os.environ else None
+    # Unset uses a random init. Track 2 also accepts a comma-separated list.
+    train_seed: int | None = TRAINING_SEEDS[0]
 
 @dataclass(slots=True)
 class TrainingStage:
@@ -102,12 +127,13 @@ TRAINING_STAGES = [
 ]
 if USE_HINTS:
     for stage in TRAINING_STAGES:
-        stage.batch_size = 8 * 2048 * 8
+        stage.batch_size = (6 if TRACK2 else 8) * 2048 * 8
         stage.lr_mul = 1.0
         if HINTS_100B:
             stage.prefix_weights = (0.0,)
+            scale = 0.7 if TRACK2 else 0.5
             for weights in (stage.mtp_weights_start, stage.mtp_weights_end):
-                weights[1:] = [w * 0.5 for w in weights[1:]]
+                weights[1:] = [w * scale for w in weights[1:]]
 
 assert VIRTUAL_SEQ_CAP % BLOCK_SIZE == 0
 assert any(s.train_max_seq_len > VIRTUAL_SEQ_CAP for s in TRAINING_STAGES), "VIRTUAL_SEQ_CAP would be inert"

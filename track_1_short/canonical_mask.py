@@ -51,34 +51,47 @@ def _ends_contraction(text: str) -> bool:
             return not before or _char_cls(before[-1]) in "LN"
     return False
 
-def _seam_classes(vocab_size, ranks):
-    # A contraction ends a pretoken, so it may never mask its successor.
-    start = np.full(vocab_size, _CLS.index("?"), dtype=np.uint8)
-    end = np.full_like(start, _CLS.index("?"))
-    closed = np.zeros(vocab_size, dtype=bool)
-    ascii_cls = bytes(_CLS.index(_char_cls(chr(i))) for i in range(128))
+def _token_edges(vocab_size, ranks):
+    """Pack token bytes and classify both ends without holding the GIL for every edge."""
+    tokens = [b""] * vocab_size
     for token, tid in ranks.items():
-        start[tid] = ascii_cls[token[0]] if token[0] < 128 else _edge_cls(token, first=True)
-        end[tid] = ascii_cls[token[-1]] if token[-1] < 128 else _edge_cls(token, first=False)
-        if b"'" in token:
-            try:
-                closed[tid] = _ends_contraction(token.decode())
-            except UnicodeDecodeError:
-                pass
-    return start, end, closed
+        tokens[tid] = token
+    raw = b"".join(tokens)
+    offsets = np.zeros(vocab_size + 1, dtype=np.int32)
+    np.cumsum(np.fromiter(map(len, tokens), dtype=np.int32), out=offsets[1:])
+
+    data = np.frombuffer(raw, dtype=np.uint8)
+    active = np.flatnonzero(np.diff(offsets))
+    ascii_cls = np.full(256, _CLS.index("?"), dtype=np.uint8)
+    ascii_cls[:128] = [_CLS.index(_char_cls(chr(i))) for i in range(128)]
+
+    def edge(first):
+        idx = offsets[active] if first else offsets[active + 1] - 1
+        table = np.full(vocab_size, _CLS.index("?"), dtype=np.uint8)
+        codes = data[idx]
+        table[active] = ascii_cls[codes]
+        for tid in active[codes >= 128]:
+            table[tid] = _edge_cls(tokens[tid], first)
+        return table
+
+    # A contraction ends a pretoken, so it may never mask its successor.
+    closed = np.zeros(vocab_size, dtype=bool)
+    apostrophes = np.flatnonzero(data == ord("'"))
+    for tid in np.searchsorted(offsets, apostrophes, side="right") - 1:
+        try:
+            closed[tid] = _ends_contraction(tokens[tid].decode())
+        except UnicodeDecodeError:
+            pass
+    return raw, offsets, edge(True), edge(False), closed
 
 
 def _pack_into(out: np.ndarray, ranks, pack):
     vocab = out.shape[0]
     assert out.dtype == np.uint8 and out.flags.c_contiguous and out.flags.writeable
     assert vocab % 8 == 0 and out.shape == (vocab, vocab // 8) and _SEAM_OK.shape == (5, 5)
-    tokens = [b""] * vocab
-    for token, tid in ranks.items():
-        tokens[tid] = token
-    offsets = np.zeros(vocab + 1, dtype=np.int32)
-    np.cumsum(np.fromiter(map(len, tokens), dtype=np.int32), out=offsets[1:])
-    arrays = (offsets, *_seam_classes(vocab, ranks), _SEAM_OK, out)
-    err = pack(vocab, b"".join(tokens), *(a.ctypes.data for a in arrays))
+    raw, offsets, start, end, closed = _token_edges(vocab, ranks)
+    arrays = (offsets, start, end, closed, _SEAM_OK, out)
+    err = pack(vocab, raw, *(a.ctypes.data for a in arrays))
     if err:
         raise RuntimeError(f"Failed to build canonical mask (error {err})")
 
@@ -145,7 +158,7 @@ def build_canonical_mask(vocab_size: int, ranks: dict | None = None, pack=None) 
 
     by_last, by_first = by_piece(lasts), by_piece(firsts)
 
-    start_cls, end_cls, closed = _seam_classes(vocab_size, ranks)
+    _, _, start_cls, end_cls, closed = _token_edges(vocab_size, ranks)
     mask = np.zeros((vocab_size, vocab_size), dtype=bool)
     for rank, (a, b) in rules.items():
         ps = np.array([p for s, e, p in by_last.get(a, ()) if s <= rank < e], dtype=np.intp)

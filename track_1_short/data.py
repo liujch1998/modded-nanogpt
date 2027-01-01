@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from track_1_short.config import HINTS_100B, USE_HINTS, VIRTUAL_SEQ_CAP
+from track_1_short.config import HINTS_100B, TRACK2, USE_HINTS, VIRTUAL_SEQ_CAP
 from track_1_short.infgram import Infgram
 from track_1_short.perf.infgram_prefetch import InfgramTransfers, PendingIDs
 from track_1_short.model.layers import next_multiple_of_n
@@ -95,7 +95,7 @@ class Batch(NamedTuple):
 
 
 # Rows of the packed cu_seqlens table per local batch size (tokens per rank); 40960 is the batch-20 taper.
-TRAIN_MAX_NUM_DOCS = {16384: 64, 32768: 96, 40960: 128, 49152: 128}
+TRAIN_MAX_NUM_DOCS = {12288: 64, 16384: 64, 32768: 96, 40960: 128, 49152: 128}
 
 
 def cu_seqlens_rows(tokens_per_rank: int) -> int:
@@ -115,7 +115,7 @@ class Shard:
         # token files at the same time as the first training steps.
         self.scanned = 0
         if HINTS_100B:
-            self.bos_idx = np.empty(0, dtype=np.int64)
+            self.bos_idx = [] if TRACK2 else np.empty(0, dtype=np.int64)
             return
 
         # Partial index now, full index async
@@ -131,7 +131,10 @@ class Shard:
         while idx + 1 >= len(self.bos_idx) and self.scanned < self.size:
             stop = min(self.size, self.scanned + 2 ** 21)
             indices = np.flatnonzero(self.tokens[self.scanned:stop].numpy() == BOS_ID)
-            self.bos_idx = np.concatenate((self.bos_idx, indices + self.scanned))
+            if TRACK2:
+                self.bos_idx.extend((indices + self.scanned).tolist())
+            else:
+                self.bos_idx = np.concatenate((self.bos_idx, indices + self.scanned))
             self.scanned = stop
 
     def _scan(self):
@@ -218,7 +221,8 @@ def split_attention_segments(cum_lengths: Tensor, cap: int) -> Tensor:
 
 def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_len: int, staging: PinnedBatchStaging | None,
                                align_to_bos: bool = True, infgram: Infgram | None = None, training: bool = True,
-                               infgram_pool: ThreadPoolExecutor | None = None, transfers: InfgramTransfers | None = None):
+                               infgram_pool: ThreadPoolExecutor | None = None, transfers: InfgramTransfers | None = None,
+                               warmup_hints: bool = False):
     # align_to_bos: each sequence begins with Beginning of Sequence token, sequences truncated to max_seq_len
     # staging: the pinned slots every batch's H2D copies go through (perf/pinned_batches.py)
     rank = dist.get_rank()
@@ -244,7 +248,7 @@ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_l
         if align_to_bos:
             try:
                 seq_starts, seq_ends = shard.next_batch(num_tokens_local, max_seq_len)
-                start_idxs, end_idxs = torch.tensor(seq_starts[rank]), torch.tensor(seq_ends[rank])
+                start_idxs, end_idxs = seq_starts[rank], seq_ends[rank]
             except StopIteration:
                 # This shard is exhausted, load the next one in the next loop iteration.
                 shard = next_shard_getter()
@@ -255,7 +259,16 @@ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_l
                     next_shard_getter = None  # no more shards to preload
                 continue
 
-            buf = torch.cat([tokens[i:j] for i, j in zip(start_idxs, end_idxs)])
+            if TRACK2:
+                # The short schedule is host-bound. Slice with Python indices,
+                # avoiding a pair of scalar tensor extractions per document.
+                raw = tokens.numpy()
+                buf = torch.from_numpy(np.concatenate([raw[i:j] for i, j in zip(start_idxs, end_idxs)]))
+                start_idxs = torch.from_numpy(np.asarray(start_idxs, dtype=np.int64))
+                end_idxs = torch.from_numpy(np.asarray(end_idxs, dtype=np.int64))
+            else:
+                start_idxs, end_idxs = torch.tensor(start_idxs), torch.tensor(end_idxs)
+                buf = torch.cat([tokens[i:j] for i, j in zip(start_idxs, end_idxs)])
             _inputs = buf[:-1]
             _targets = buf[1:]
             end_idxs[-1] -= 1  # last document was too long to account for _targets offset
@@ -287,16 +300,26 @@ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_l
         _cum_lengths = _cum_lengths.to(dtype=torch.int32)
         # The CPU tensors belong to this batch, unlike the reusable pinned staging slots.
         pending = None
-        if infgram is not None and infgram_pool is not None:
+        if not warmup_hints and infgram is not None and infgram_pool is not None:
             pending = infgram.submit(infgram_pool, _inputs, _cum_lengths, training=training)
             if transfers is not None:
                 pending = transfers.submit(pending)
-        _ngram_ids = ngram_row_ids(_inputs)
+        # Preserve the batch layout when the hashed embedding is disabled.
+        _ngram_ids = _inputs.new_empty(0) if TRACK2 else ngram_row_ids(_inputs)
         tensors = _inputs, _targets, _cum_lengths, _ngram_ids
         inputs, targets, cum_seqlens, ngram_ids = staging.upload(*tensors) if staging is not None else tensors
 
         infgram_ids = None
-        if infgram is not None and pending is None:
+        if warmup_hints:
+            # Exercise the same kernels without racing the index build.
+            # Only graph capture uses these placeholders. The trainer resets
+            # all model and optimizer state and creates new timed loaders.
+            assert training and infgram is not None and infgram.match_info
+            infgram_ids = inputs.new_full((len(inputs), infgram.columns), -1)
+            infgram_ids[:, :20] = inputs[:, None]
+            infgram_ids[:, 20] = 34  # one-token context, one vote
+            infgram_ids[:, 21:28] = 0
+        elif infgram is not None and pending is None:
             candidates = infgram(_inputs, _cum_lengths, training=training)
             infgram_ids = candidates.to(inputs.device, non_blocking=True)
 

@@ -1,4 +1,5 @@
-"""NanoGPT speedrun, track 1: train a GPT-2 small-scale model to 3.28 FineWeb val loss on 8xH100.
+"""NanoGPT speedrun on 8xH100. Track 1 targets 3.28 FineWeb validation loss.
+The optional 100B retrieval experiment for Track 2 targets 2.92.
 
 Launch: torchrun --standalone --nproc_per_node=8 train_gpt.py
 
@@ -14,7 +15,7 @@ os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 from track_1_short.run_log import log_environment, read_source, start_run_log
 
 # Read the source ASAP, for the run log.
-code = read_source(sys.argv[0])
+code = read_source(sys.argv[0]) if os.environ.get("RANK", "0") == "0" else ""
 
 import copy
 from concurrent.futures import ThreadPoolExecutor
@@ -24,32 +25,68 @@ import time
 
 import torch
 
-torch.empty(
-    1, device=f"cuda:{os.environ['LOCAL_RANK']}", requires_grad=True
-).backward()  # prevents a bug on some systems
-import torch._dynamo as dynamo
-import torch.distributed as dist
-from torch import nn
-
-# torch._inductor.config.coordinate_descent_tuning = True # we have banned this flag for new records because it causes compilation to take 30min
-from track_1_short.canonical_mask import BackgroundCanonicalMask
 from track_1_short.config import (
     HINTS_100B,
     INFGRAM_RECIPE,
     LR_COOLDOWN_FRAC,
     MODEL_DIM,
+    TRACK2,
+    TRACK2_EAGER,
     USE_HINTS,
     SPLIT_EMBED_STAGE,
     TRAINING_STAGES,
+    TRAINING_SEEDS,
     WS_POST_YARN_EXT,
     Hyperparameters,
 )
 from track_1_short.infgram import Infgram, NativePool
+
+# Build the native reader alongside CUDA initialization and Python
+# imports. It only opens the index and compiles the CPU library.
+pending_index = pending_preload = None
+if __name__ == "__main__" and TRACK2:
+    index_pool = ThreadPoolExecutor(1)
+    pending_index = index_pool.submit(Infgram.from_env, match_info=True)
+    # Once the CPU extension is ready, fault in the index while the
+    # distributed group and model are initialized. LinkBuilder joins it.
+    def preload_index():
+        engine = pending_index.result()
+        started = time.perf_counter()
+        if engine is not None:
+            engine.preload(parallel=True)
+        return time.perf_counter() - started
+
+    pending_preload = index_pool.submit(preload_index)
+    index_pool.shutdown(wait=False)
+
+torch.empty(
+    1, device=f"cuda:{os.environ['LOCAL_RANK']}", requires_grad=True
+).backward()  # prevents a bug on some systems
+import torch._dynamo as dynamo
+from track_1_short.perf.kernels.mlp import prime_stage_cache
+
+pending_stages = None
+if __name__ == "__main__" and TRACK2_EAGER:
+    # First use loads the Triton driver. Run the existing MLP warmup
+    # before the index mappings compete with kernel initialization.
+    def prepare_stages():
+        torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+        prime_stage_cache()
+
+    stage_pool = ThreadPoolExecutor(1)
+    pending_stages = stage_pool.submit(prepare_stages)
+    stage_pool.shutdown(wait=False)
+
+import torch.distributed as dist
+from torch import nn
+
+# torch._inductor.config.coordinate_descent_tuning = True # we have banned this flag for new records because it causes compilation to take 30min
+from track_1_short.canonical_mask import BackgroundCanonicalMask
 from track_1_short.infgram_links import LinkBuilder
 from track_1_short.perf.infgram_prefetch import InfgramTransfers
 from track_1_short.data import ScheduledBatches, cu_seqlens_rows, distributed_data_generator
 from track_1_short.distributed import setup_distributed
-from track_1_short.model.gpt import ATTN_BANK_ORDER, FP8_EXACT_SCALE_CALLS, GPT
+from track_1_short.model.gpt import ATTN_BANK_ORDER, EVAL_CE_SLAB_ROWS, FP8_EXACT_SCALE_CALLS, GPT
 from track_1_short.model.prefix_prediction import build_prefix_table_bucket
 from track_1_short.ngram_table import (
     MAX_CYCLE_STEPS,
@@ -64,10 +101,9 @@ from track_1_short.perf.cuda_graphs.fp8_refresh_graphs import Fp8RefreshGraphs
 from track_1_short.perf.cuda_graphs.optimizer_graphs import AnvilBankGraphs, assert_banks_alias_live_state
 from track_1_short.perf.cuda_graphs.step_graphs import StepGraphs
 from track_1_short.perf.deferred_gathers import DEFERRED_LABELS, DeferredGathers
-from track_1_short.perf.kernels.mlp import prime_stage_cache
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
-from track_1_short.perf.row_prefetch import PrefetchStaging, RowPrefetch
-from track_1_short.perf.value_embed_pull import ValueEmbedPull
+from track_1_short.perf.row_prefetch import PREP_SLACK_STEPS, DensePrefetch, PrefetchStaging, RowPrefetch
+from track_1_short.perf.value_embed_pull import DenseValueEmbeds, ValueEmbedPull
 from track_1_short.sampled_softmax import SampledSoftmax
 from track_1_short.schedule import TrainingSchedule
 from track_1_short.tail_average import TailAverages
@@ -110,8 +146,9 @@ def train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, bat
     # Eager, between the two replays: the next cycle's row-id exchange hides under the backward.
     row_prefetch.after_forward(step)
     ngram_grad = step_graphs.backward()
-    ngram_table.accumulate_grad(ngram_slots, step_graphs.hold_ngram_grad(
-        ngram_grad, pending=len(ngram_table.pending), event_this_step=row_prefetch.is_update(step)))
+    if ngram_table is not None:
+        ngram_table.accumulate_grad(ngram_slots, step_graphs.hold_ngram_grad(
+            ngram_grad, pending=len(ngram_table.pending), event_this_step=row_prefetch.is_update(step)))
     sampled_softmax.mark_readers_done()
     row_prefetch.post_prep(step)
     if prefetch_next:
@@ -123,7 +160,7 @@ def train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, bat
 
 
 def main():
-    infgram = Infgram.from_env(match_info=USE_HINTS)
+    infgram = pending_index.result() if pending_index else Infgram.from_env(match_info=USE_HINTS)
     if USE_HINTS and infgram is None:
         raise ValueError(f"INFGRAM_RECIPE={INFGRAM_RECIPE} requires INFGRAM_EMB=1")
     prefetch = os.getenv("INFGRAM_PREFETCH", "1")
@@ -155,10 +192,10 @@ def run(infgram, infgram_pool, cleanup):
     if infgram_pool is not None:
         infgram.pin_memory = True
 
-    def train_loader():
+    def train_loader(*, warmup=False):
         return distributed_data_generator(
             args.train_files, TRAINING_STAGES[0].batch_size, TRAINING_STAGES[0].train_max_seq_len, batch_staging,
-            infgram=infgram, infgram_pool=infgram_pool, transfers=transfers,
+            infgram=infgram, infgram_pool=infgram_pool, transfers=transfers, warmup_hints=warmup and TRACK2,
         )
 
     def val_loader(staging=batch_staging, pool=None):
@@ -173,7 +210,8 @@ def run(infgram, infgram_pool, cleanup):
     )
 
     print0, flush_log = start_run_log(env.master_process, args.run_id)
-    log_environment(print0, code)
+    if env.master_process:
+        log_environment(print0, code)
     link_builder = None
     if infgram is not None:
         print0(f"Infgram embeddings: {infgram.path}, train={infgram.method_train}, eval={infgram.method_eval}, "
@@ -182,10 +220,21 @@ def run(infgram, infgram_pool, cleanup):
         if HINTS_100B:
             # Overlap the index-only work with graph compilation. publish()
             # waits for the residency check on every rank before training.
-            print0("Preloading infgram and preparing shared links during warmup", console=True)
-            link_builder = LinkBuilder(infgram, env.rank, env.world_size, preload=True,
-                                       cache_dir=os.getenv("INFGRAM_LINK_CACHE"))
+            cache_dir = os.getenv("INFGRAM_LINK_CACHE")
+            if TRACK2:
+                mode = "direct lookup" if TRACK2_EAGER and not cache_dir else "packed links"
+                print0(f"Track 2 target 2.92, {mode}, eager capture={TRACK2_EAGER}, "
+                       f"validation targets={args.val_tokens}", console=True)
+            print0("Preloading infgram and preparing shared index tables", console=True)
+            link_builder = LinkBuilder(infgram, env.rank, env.world_size, preload=True, cache_dir=cache_dir,
+                                       preloaded=pending_preload, track2=TRACK2,
+                                       direct=TRACK2_EAGER and not cache_dir,
+                                       gpu_device=env.device if os.getenv("TRACK2_GPU_LINKS", "1") == "1" else None)
             cleanup.callback(link_builder.close)
+            if link_builder.gpu_links:
+                print0("Building packed links across the GPUs before model allocation", console=True)
+                link_builder.prepare_gpu_links(env.device)
+                print0(f"GPU links ready in {link_builder.gpu_elapsed:.2f}s", console=True)
         else:
             # Warm the shared file cache once, then populate each other rank's page tables.
             started = time.perf_counter()
@@ -210,7 +259,7 @@ def run(infgram, infgram_pool, cleanup):
     ########################################
     #          Model and optimizer         #
     ########################################
-    model: nn.Module = GPT(
+    architecture = dict(
         vocab_size=50257,
         num_layers=11,
         num_heads=MODEL_DIM // 128,
@@ -220,7 +269,15 @@ def run(infgram, infgram_pool, cleanup):
         ngram_dim=NGRAM_DIM,
         world_size=env.world_size,
         device=env.device,
-    ).cuda()
+    )
+
+    def fresh_model(prior=None) -> GPT:
+        # Create the large random value embeddings and token vectors directly
+        # on this rank's GPU. Use the same path for the first and later seeds.
+        with torch.device(env.device) if TRACK2 else nullcontext():
+            return GPT(**architecture, prior=prior).cuda()
+
+    model: nn.Module = fresh_model()
     attn_widths = {layer: (model.attn_qk_dim(layer), model.attn_v_dim(layer)) for layer in ATTN_BANK_ORDER}
     print0(
         f"attention heads={model.num_heads} (qk, v) head widths by layer, in bank order={attn_widths} "
@@ -232,19 +289,26 @@ def run(infgram, infgram_pool, cleanup):
     model.cast_matrix_weights_bf16()
     for param in model.parameters():
         dist.broadcast(param.detach(), 0)
-    dist.broadcast(model.ngram_sign_pool, 0)  # buffer, not in parameters()
-    # The hashed n-gram table: 1/world_size of its rows on each rank, with its own sparse Adam. Not a
-    # model parameter, so neither the broadcast above nor the state_dict below ever holds it.
-    ngram_table = NgramTable(model.ngram_cache, max_step_tokens=max_step_tokens,
-                             max_events=training_schedule.total_steps,
-                             rank=env.rank, world_size=env.world_size, device=env.device)
-    # The row prefetch's pinned upload rings and prep thread, allocated and started off the clock.
-    prefetch_staging = PrefetchStaging(max_ngram_rows=2 * MAX_CYCLE_STEPS * max_step_tokens,
-                                       max_value_embed_rows=model.value_embeds.shape[0], device=env.device)
+    # Track 2 uses value embeddings without the hashed table.
+    ngram_table = None
+    if model.ngram_cache is not None:
+        dist.broadcast(model.ngram_sign_pool, 0)  # buffer, not in parameters()
+        # The hashed n-gram table: 1/world_size of its rows on each rank, with its own sparse Adam. Not a
+        # model parameter, so neither the broadcast above nor the state_dict below ever holds it.
+        ngram_table = NgramTable(model.ngram_cache, max_step_tokens=max_step_tokens,
+                                 max_events=training_schedule.total_steps,
+                                 rank=env.rank, world_size=env.world_size, device=env.device)
+    # Track 2 reduces the full, narrow table and needs no row-ID lists or prep thread.
+    prefetch_type = DensePrefetch if TRACK2 else RowPrefetch
+    prefetch_staging = None if TRACK2 else PrefetchStaging(
+        max_ngram_rows=2 * MAX_CYCLE_STEPS * max_step_tokens,
+        max_value_embed_rows=model.value_embeds.shape[0], device=env.device)
+    if pending_stages is not None:
+        pending_stages.result()
     model.quantize_attn_fp8()
     model.quantize_mlp_fp8(refresh_lm=True)
-    # The fused MLP kernel picks its pipeline depth by trial launch, which cannot run under compile.
-    prime_stage_cache()
+    if pending_stages is None:
+        prime_stage_cache()
 
     # Early steps train on a sampled softmax (see track_1_short/sampled_softmax.py).
     sampled_softmax = SampledSoftmax(
@@ -254,12 +318,15 @@ def run(infgram, infgram_pool, cleanup):
     print0(f"sampled softmax: P by step change {[(s, sampled_softmax.counts[s]) for s in [0, *sampled_softmax.count_change_steps()]]}")
 
     uncompiled_model = model  # the CUDA-graph owners read and set attributes on the module itself
-    model: nn.Module = torch.compile(model, dynamic=False, fullgraph=True)
+    # On a single run, eager capture can save more setup time than
+    # Inductor saves on the clock. Both paths replay sealed CUDA graphs.
+    if not TRACK2_EAGER:
+        model = torch.compile(model, dynamic=False, fullgraph=True)
     # The ANVIL bank updates run through their CUDA graphs once captured (eagerly before).
     optimizer_graphs = AnvilBankGraphs(env.device)
     training_manager = TrainingManager(model, training_schedule, bank_update=optimizer_graphs.update)
-    # value_embeds' gradient buffer, row-sparse update and replica pulls, on the n-gram table's cycles.
-    value_embed_pull = ValueEmbedPull(model.value_embeds, model.vocab_size, training_manager.optimizer,
+    value_type = DenseValueEmbeds if TRACK2 else ValueEmbedPull
+    value_embed_pull = value_type(model.value_embeds, model.vocab_size, training_manager.optimizer,
                                       rank=env.rank, world_size=env.world_size, device=env.device)
     tail_averages = TailAverages(training_manager.optimizer, env.rank, value_embed_updates=is_update_step,
                                  total_steps=training_schedule.total_steps)
@@ -277,7 +344,10 @@ def run(infgram, infgram_pool, cleanup):
     ########################################
     #            Warmup kernels            #
     ########################################
-    print0("Compiling model, warming up kernels and capturing CUDA graphs (~7 minutes on first execution)", console=True)
+    if TRACK2_EAGER:
+        print0("Warming up kernels and capturing eager CUDA graphs", console=True)
+    else:
+        print0("Compiling model, warming up kernels and capturing CUDA graphs (~7 minutes on first execution)", console=True)
     # Warmup the training kernels, then re-initialize the state so we aren't cheating. The n-gram
     # table (16 GB per rank) is not copied: it starts at zero, so ngram_table.reset() restores it.
     initial_state = dict(model=copy.deepcopy(model.state_dict()),
@@ -299,14 +369,31 @@ def run(infgram, infgram_pool, cleanup):
            f"(warmup visits {sorted(capture_plan.visits.values())}); optimizer graphs captured at step "
            f"{warmup_steps[capture_plan.optimizer_capture_at]}, fp8 refresh graphs at step "
            f"{warmup_steps[capture_plan.fp8_capture_at]}", console=True)
-    warmup_batches = ScheduledBatches(train_loader(), training_schedule, steps=warmup_steps)
+    warmup_batches = ScheduledBatches(train_loader(warmup=True), training_schedule, steps=warmup_steps)
     # The warmup runs the same row prefetch over its (non-consecutive) steps. The tables update on
     # every Adam step there, so every warmup cycle fits the cache; the cadence only changes scalars.
-    warmup_prefetch = RowPrefetch(ngram_table, value_embed_pull, warmup_batches, warmup_steps,
-                                  training_manager.is_adam_step, prefetch_staging)
+    warmup_prefetch = prefetch_type(ngram_table, value_embed_pull, warmup_batches, warmup_steps,
+                                    training_manager.is_adam_step, prefetch_staging)
     for position, step in enumerate(warmup_steps):
         training_manager.advance_schedule(step)
         deferred_gathers.flush()
+        if TRACK2 and position == 0:
+            # Warm the projection and full-vocabulary kernels with a
+            # training batch and zero index tables. This phase never reads
+            # validation. All timed loaders and model weights reset below.
+            batch = warmup_batches.peek(step)
+            with torch.no_grad():
+                uncompiled_model.prior.project(uncompiled_model.lm_head.weight.T)
+                uncompiled_model.eval()
+                # Repeat training tokens so rotary kernels see the validation shape too.
+                rows = val_tokens_per_rank
+                pos = torch.arange(rows, device=env.device) % len(batch.inputs)
+                spans = torch.arange(0, rows + 1, 2048, dtype=torch.int32, device=env.device)
+                uncompiled_model(batch.inputs[pos], batch.targets[pos], spans, batch.ngram_ids,
+                                 training_manager.get_forward_args(), infgram_ids=batch.infgram_ids[pos])
+                del pos, spans
+                uncompiled_model.train()
+            del batch
         # The tail captures, between steps with nothing in flight (see capture_plan.py for the positions).
         if position == capture_plan.optimizer_capture_at:
             optimizer_graphs.capture([training_manager.optimizer.banks[label] for label in training_manager.work_order
@@ -327,21 +414,30 @@ def run(infgram, infgram_pool, cleanup):
     torch.cuda.synchronize()
     # Every address a graph baked, before the reset: the reset must restore state in place.
     addresses = baked_addresses(uncompiled_model, training_manager.optimizer, step_graphs)
-    model.zero_grad(set_to_none=True)
-    model.load_state_dict(initial_state["model"])
-    training_manager.reset(initial_state["optimizer"])
-    ngram_table.reset()  # the shard, its Adam state, the live cycle and any unapplied gradient
-    value_embed_pull.reset()  # the live cycle and any unapplied gradient; the replica was restored above
-    sampled_softmax.reset()
-    del warmup_batches, warmup_prefetch, initial_state
-    # The FP8 scales are not in the state_dict: restart them from the restored weights.
-    model.rearm_fp8_bootstrap()
-    model.quantize_attn_fp8()
-    model.quantize_mlp_fp8(refresh_lm=True)
-    model.train()
-    # Replay safety: nothing a graph baked moved, and the optimizer banks still alias the live state.
-    assert_addresses_unchanged(addresses, baked_addresses(uncompiled_model, training_manager.optimizer, step_graphs))
-    assert_banks_alias_live_state(training_manager.optimizer)
+
+    def reset_training(target, weights, optimizer_state, addresses):
+        # The compiled module prefixes state keys. Use the same module
+        # that produced the weights when restoring the graph storage.
+        model.zero_grad(set_to_none=True)
+        target.load_state_dict(weights)
+        training_manager.reset(optimizer_state)
+        if ngram_table is not None:
+            ngram_table.reset()  # the shard, Adam state, live cycle and any unapplied gradient
+        value_embed_pull.reset()
+        sampled_softmax.reset()
+        # FP8 scales live outside state_dict. Restart from the restored weights.
+        model.rearm_fp8_bootstrap()
+        model.quantize_attn_fp8()
+        model.quantize_mlp_fp8(refresh_lm=not TRACK2)
+        model.train()
+        assert_addresses_unchanged(addresses, baked_addresses(uncompiled_model, training_manager.optimizer, step_graphs))
+        assert_banks_alias_live_state(training_manager.optimizer)
+
+    reset_training(model, initial_state["model"], initial_state["optimizer"], addresses)
+    del warmup_batches, warmup_prefetch
+    if len(TRAINING_SEEDS) > 1:
+        empty_optimizer = initial_state["optimizer"]
+    del initial_state
     del addresses
     print0(f"CUDA graphs sealed: {2 * len(step_graphs.captured)} step, {len(optimizer_graphs.graphs)} optimizer, "
            f"{len(fp8_refresh.captured)} fp8 refresh; addresses unchanged across the reset", console=True)
@@ -351,19 +447,25 @@ def run(infgram, infgram_pool, cleanup):
     ########################################
     if link_builder is not None:
         started = time.perf_counter()
-        elapsed = link_builder.publish()
+        load_priors = uncompiled_model.prior.load_priors if TRACK2 else None
+        elapsed = link_builder.publish(load_priors=load_priors)
         if HINTS_100B:
             # Building the shared table can put pressure on the file cache.
             # Recheck both index mappings after the table is in place.
             index_bytes = infgram.verify_resident()
-            uncompiled_model.hints.initialize_bias(infgram.token_frequencies(uncompiled_model.vocab_size))
+            frequencies = infgram.token_frequencies(uncompiled_model.vocab_size)
+            uncompiled_model.hints.initialize_bias(frequencies)
+            if TRACK2:
+                uncompiled_model.prior.initialize_unigrams(frequencies, max_step_tokens)
         dist.barrier()
         if HINTS_100B:
             print0(f"Infgram preload verified on {env.world_size} ranks: {index_bytes / 2**30:.2f} GiB "
-                   f"resident, rank 0 preload and directory {link_builder.preload_time:.2f}s", console=True)
+                   f"resident, rank 0 index setup {link_builder.preload_time:.2f}s", console=True)
         action = "reuse" if link_builder.reused else "build"
-        print0(f"Infgram links {link_builder.nbytes / 2**30:.2f} GiB shared, rank 0 {action} {elapsed:.2f}s "
-               f"during warmup, join and map {time.perf_counter() - started:.2f}s", console=True)
+        phase = "before" if link_builder.gpu_links else "during"
+        tables = "prefix directory" if link_builder.direct else "links"
+        print0(f"Infgram {tables} {link_builder.nbytes / 2**30:.2f} GiB shared, rank 0 {action} {elapsed:.2f}s "
+               f"{phase} warmup, join and map {time.perf_counter() - started:.2f}s", console=True)
     assert args.val_tokens % args.val_batch_size == 0
     val_steps = args.val_tokens // args.val_batch_size
     # Start independent CUDA work only after all graph captures are sealed.
@@ -373,156 +475,223 @@ def run(infgram, infgram_pool, cleanup):
             # exclusive use of this rank's lookup threads and both readers.
             infgram_pool.shutdown()
             if HINTS_100B:
-                # The validation set is larger than this recipe's entire
-                # training run. Give it more workers when training is caught up.
+                # Give validation more workers when training is caught up.
+                # On the short preset validation exceeds the training set.
                 workers = infgram.threads
-                if args.val_loss_every == 0:
-                    infgram.reserve_validation(val_steps, val_tokens_per_rank)
-                queue = NativePool(infgram, reserved=min(workers // 4, 6), spare=min(workers, 17))
+                if TRACK2:
+                    # For end-only evaluation both splits pass through the
+                    # transfer stream, which can count the secondary votes.
+                    queue = NativePool(infgram, reserved=workers // 2, spare=workers,
+                                       raw_votes=args.val_loss_every == 0)
+                else:
+                    queue = NativePool(infgram, reserved=min(workers // 4, 6), spare=min(workers, 17))
             else:
                 queue = NativePool(infgram)
             infgram_pool = cleanup.enter_context(queue)
+            if HINTS_100B and args.val_loss_every == 0:
+                infgram.reserve_validation(val_steps, val_tokens_per_rank, columns=queue.columns)
+                if TRACK2:
+                    # Prime the pinned allocator for the training queue. The
+                    # timed loader still fetches every token and fills every ID.
+                    slots = [torch.empty((max_step_tokens, queue.columns), dtype=torch.int32, pin_memory=True)
+                             for _ in range(PREP_SLACK_STEPS + 2)]
+                    del slots
         transfers = InfgramTransfers(env.device, infgram_pool, infgram.threads,
                                      validation_depth=val_steps if HINTS_100B else 1)
         cleanup.callback(transfers.close)
-    batches = ScheduledBatches(train_loader(), training_schedule, steps=range(training_schedule.total_steps))
-    row_prefetch = RowPrefetch(ngram_table, value_embed_pull, batches, range(training_schedule.total_steps),
-                               is_update_step, prefetch_staging)
 
-    # Rank 0 builds the canonical mask while we train. Intermediate validations
-    # use the all-zero buffer. Only the buffer is allocated here. The build
-    # is started below the clock, so its whole cost -- not just its use -- lands in the timed region.
-    pack_mask = infgram.library.pack_canonical_mask if USE_HINTS else None
-    canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=env.master_process, print0=print0, pack=pack_mask)
+    if len(TRAINING_SEEDS) > 1:
+        # The evaluation tables can grow once during publication.
+        addresses = baked_addresses(uncompiled_model, training_manager.optimizer, step_graphs)
+    for trial, seed in enumerate(TRAINING_SEEDS):
+        if len(TRAINING_SEEDS) > 1:
+            print0(f"Independent initialization {trial + 1}/{len(TRAINING_SEEDS)}, seed={seed}", console=True)
+        if trial:
+            # Reuse the read-only prior and the sealed graphs. Create a fresh
+            # model, then copy its parameters into the original graph storage.
+            torch.manual_seed(seed)
+            fresh = fresh_model(uncompiled_model.prior)
+            fresh.cast_matrix_weights_bf16()
+            for param in fresh.parameters():
+                dist.broadcast(param.detach(), 0)
+            reset_training(uncompiled_model, fresh.state_dict(), empty_optimizer, addresses)
+            del fresh
+            uncompiled_model.hints.initialize_bias(frequencies)
+            tail_averages = TailAverages(training_manager.optimizer, env.rank, value_embed_updates=is_update_step,
+                                         total_steps=training_schedule.total_steps)
+            if transfers is not None and args.val_loss_every == 0:
+                infgram.reserve_validation(val_steps, val_tokens_per_rank, columns=queue.columns)
 
-    # No cyclic GC inside the timed loop: a multi-ms generation-2 pause on one rank stalls every rank at
-    # the next collective. What survives until now is frozen out of all future scans; the garbage the
-    # loop makes is collected at each validation, with the clock stopped (record #360).
-    gc.collect()
-    gc.freeze()
-    gc.disable()
+        batches = ScheduledBatches(train_loader(), training_schedule, steps=range(training_schedule.total_steps))
+        row_prefetch = prefetch_type(ngram_table, value_embed_pull, batches, range(training_schedule.total_steps),
+                                     is_update_step, prefetch_staging)
 
-    # From here a window change rebuilds only the rotary rows a training step reads; each validation
-    # completes the tables first (model/attention.py Yarn; record #360). Warmup rebuilt them whole.
-    uncompiled_model.limit_yarn_rebuild(max_step_tokens)
+        # Rank 0 builds the canonical mask while we train. Intermediate validations
+        # use the all-zero buffer. Only the buffer is allocated here. The build
+        # is started below the clock, so its whole cost -- not just its use -- lands in the timed region.
+        pack_mask = infgram.library.pack_canonical_mask if USE_HINTS else None
+        canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=env.master_process, print0=print0, pack=pack_mask)
 
-    training_time_ms = 0
-    # Keep uneven reset times across ranks out of the timed comparison.
-    # No batch has been read by the new loaders at this point.
-    if infgram is not None:
-        dist.barrier()
-    # start the clock
-    torch.cuda.synchronize()
-    t0 = timer_start = time.perf_counter()
-    # Let the initial training and validation queries enter the queue before
-    # the mask builder competes with the data loaders for the Python GIL.
-    mask_start = min(4, training_schedule.total_steps) if HINTS_100B else 0
-    if mask_start == 0:
-        canon_mask_builder.start()
-    if any(any(stage.prefix_weights) for stage in TRAINING_STAGES):
-        # Prefix-token table build, inside the timed region. The tokenizer was loaded at import
-        # (get_encoding is cached in tiktoken's registry), so this pays only the table construction,
-        # split across ranks: each builds one token bucket and the max over ranks is the whole table.
-        # In-place copy and reduce keep the buffer's tensor identity, which the compiled graph holds.
-        model.prefix_table.copy_(build_prefix_table_bucket(model.vocab_size, bucket=env.rank, num_buckets=env.world_size))
-        dist.all_reduce(model.prefix_table, op=dist.ReduceOp.MAX)
-        # The candidate build maps prefix targets on the host.
-        sampled_softmax.set_prefix_table(model.prefix_table.cpu().numpy())
-    # Only input-dependent work can overlap training. All retrieval and data
-    # transfer still runs under the timer, and model-dependent row pulls stay last.
-    val_future = None
-    if transfers is not None and args.val_loss_every == 0:
-        val_future = transfers.prefetch_validation(val_loader, val_steps)
-    # begin training
-    for step in range(training_schedule.total_steps + 1):
-        if step == mask_start and step > 0:
+        # No cyclic GC inside the timed loop: a multi-ms generation-2 pause on one rank stalls every rank at
+        # the next collective. What survives until now is frozen out of all future scans; the garbage the
+        # loop makes is collected at each validation, with the clock stopped (record #360).
+        gc.collect()
+        if trial == 0:
+            gc.freeze()
+        if TRACK2:
+            # The graph captures use smaller batches. Prime the CUDA allocator
+            # for the measured peak of the full-size validation forward (MLP,
+            # attention and the vocabulary projection). No data is read here.
+            workspace = torch.empty((4, EVAL_CE_SLAB_ROWS, model.vocab_size), device=env.device, dtype=torch.uint8)
+            del workspace
+        gc.disable()
+
+        # From here a window change rebuilds only the rotary rows a training step reads; each validation
+        # completes the tables first (model/attention.py Yarn; record #360). Warmup rebuilt them whole.
+        uncompiled_model.limit_yarn_rebuild(max_step_tokens)
+
+        training_time_ms = 0
+        # Keep uneven reset times across ranks out of the timed comparison.
+        # No batch has been read by the new loaders at this point.
+        if infgram is not None:
+            dist.barrier()
+        # start the clock
+        torch.cuda.synchronize()
+        t0 = timer_start = time.perf_counter()
+        # Let the initial training and validation queries enter the queue before
+        # the mask builder competes with the data loaders for the Python GIL.
+        mask_start = min(4, training_schedule.total_steps) if HINTS_100B else 0
+        if mask_start == 0:
             canon_mask_builder.start()
-        last_step = (step == training_schedule.total_steps)
-        training_manager.advance_schedule(step)
-        # --------------- VALIDATION SECTION -----------------
-        if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0):
-            # The deferred gathers land first: validation reads the banks and, at the last step, ships
-            # into them.
+        if any(any(stage.prefix_weights) for stage in TRAINING_STAGES):
+            # Prefix-token table build, inside the timed region. The tokenizer was loaded at import
+            # (get_encoding is cached in tiktoken's registry), so this pays only the table construction,
+            # split across ranks: each builds one token bucket and the max over ranks is the whole table.
+            # In-place copy and reduce keep the buffer's tensor identity, which the compiled graph holds.
+            model.prefix_table.copy_(build_prefix_table_bucket(model.vocab_size, bucket=env.rank, num_buckets=env.world_size))
+            dist.all_reduce(model.prefix_table, op=dist.ReduceOp.MAX)
+            # The candidate build maps prefix targets on the host.
+            sampled_softmax.set_prefix_table(model.prefix_table.cpu().numpy())
+        # Only input-dependent work can overlap training. All retrieval and data
+        # transfer still runs under the timer, and model-dependent row pulls stay last.
+        val_future = None
+        if transfers is not None and args.val_loss_every == 0:
+            val_future = transfers.prefetch_validation(val_loader, val_steps)
+        if TRACK2:
+            # Project the index statistics onto this seed's random weights
+            # and refresh their FP8 copies inside the timed interval.
+            uncompiled_model.initialize_context_embeddings()
+        # begin training
+        for step in range(training_schedule.total_steps + 1):
+            if step == mask_start and step > 0:
+                canon_mask_builder.start()
+            last_step = (step == training_schedule.total_steps)
+            training_manager.advance_schedule(step)
+            # --------------- VALIDATION SECTION -----------------
+            if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0):
+                # The deferred gathers land first: validation reads the banks and, at the last step, ships
+                # into them.
+                if last_step:
+                    # The final fp8 refresh is skipped, not moved off the clock: its one consumer is a
+                    # training forward, and the run ends after this validation.
+                    deferred_gathers.flush_final()
+                    training_manager.apply_final_ws_ext()
+                    # Both on the clock: the wait in case the build is somehow not done, and the copy
+                    # and broadcast of the result because they are part of the mask's cost.
+                    canon_mask_builder.wait()
+                    canon_mask_builder.collect(model.canon_mask)
+                    # On the clock: evaluate (and keep) the tail-averaged weights, not the final iterate.
+                    # The ship also gathers value_embeds whole.
+                    tail_averages.ship()
+                else:
+                    deferred_gathers.flush()
+                    # On the clock: only the live cycle's rows of each value_embeds replica are current, and
+                    # validation reads every token (perf/value_embed_pull.py).
+                    value_embed_pull.gather_replica()
+                uncompiled_model.complete_yarn_tables()
+                # On the clock (record #360): the table has no replica, so reading the val batches and pulling
+                # their n-gram rows is part of the run's cost. The cache holds one batch, so the untimed loop
+                # below lands each batch's rows again (same routes, no new exchange) right before its forward.
+                if val_future is not None:
+                    val_batches = [batch.stage(batch_staging) for batch in val_future.result()]
+                    val_future = None
+                else:
+                    val_loader_iter = val_loader()
+                    val_batches = [next(val_loader_iter) for _ in range(val_steps)]
+                    del val_loader_iter
+                if ngram_table is not None:
+                    val_pulls = ngram_table.eval_pulls([batch.ngram_ids for batch in val_batches])
+                    for pull in val_pulls:
+                        ngram_table.land(pull)
+                else:
+                    val_pulls = [None] * len(val_batches)
+                # Account for validation retrieval and uploads under the same timer as synchronous runs.
+                if infgram_pool is not None:
+                    val_batches = [batch.resolve_infgram() for batch in val_batches]
+                if TRACK2 and env.world_size > 1:
+                    # Include the last rank to finish validation retrieval.
+                    dist.barrier()
+                # stop the clock
+                torch.cuda.synchronize()
+                training_time_ms += 1000 * (time.perf_counter() - t0)
+                model.eval()
+                # Track 2 uses a dedicated full-vocabulary loss kernel and
+                # avoids compiling a one-use validation graph.
+                eval_model = uncompiled_model if TRACK2 else model
+                val_loss = 0
+                with torch.no_grad():
+                    for batch, pull in zip(val_batches, val_pulls):
+                        slots = batch.ngram_ids
+                        if ngram_table is not None:
+                            ngram_table.land(pull)
+                            slots = ngram_table.slots(pull, slots)
+                        val_loss += eval_model(batch.inputs, batch.targets, batch.cum_seqlens, slots,
+                                               training_manager.get_forward_args(), infgram_ids=batch.infgram_ids).mean()
+                val_loss /= val_steps
+                del val_batches, val_pulls
+                dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
+                digits = 7 if infgram is not None else 4
+                print0(f"step:{step}/{training_schedule.total_steps} val_loss:{val_loss:.{digits}f} train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms/max(step, 1):.2f}ms", console=True)
+                if infgram is not None:
+                    elapsed = time.perf_counter() - timer_start
+                    print0(f"Elapsed from training start through validation loss: {elapsed:.4f}s", console=True)
+                # The clock is stopped: flush the log and collect the loop's garbage here.
+                flush_log()
+                gc.collect()
+                model.train()
+                # start the clock again
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+
             if last_step:
-                # The final fp8 refresh is skipped, not moved off the clock: its one consumer is a
-                # training forward, and the run ends after this validation.
-                deferred_gathers.flush_final()
-                training_manager.apply_final_ws_ext()
-                # Both on the clock: the wait in case the build is somehow not done, and the copy
-                # and broadcast of the result because they are part of the mask's cost.
-                canon_mask_builder.wait()
-                canon_mask_builder.collect(model.canon_mask)
-                # On the clock: evaluate (and keep) the tail-averaged weights, not the final iterate.
-                # The ship also gathers value_embeds whole.
-                tail_averages.ship()
-            else:
-                deferred_gathers.flush()
-                # On the clock: only the live cycle's rows of each value_embeds replica are current, and
-                # validation reads every token (perf/value_embed_pull.py).
-                value_embed_pull.gather_replica()
-            uncompiled_model.complete_yarn_tables()
-            # On the clock (record #360): the table has no replica, so reading the val batches and pulling
-            # their n-gram rows is part of the run's cost. The cache holds one batch, so the untimed loop
-            # below lands each batch's rows again (same routes, no new exchange) right before its forward.
-            if val_future is not None:
-                val_batches = [batch.stage(batch_staging) for batch in val_future.result()]
-                val_future = None
-            else:
-                val_loader_iter = val_loader()
-                val_batches = [next(val_loader_iter) for _ in range(val_steps)]
-                del val_loader_iter
-            val_pulls = ngram_table.eval_pulls([batch.ngram_ids for batch in val_batches])
-            for pull in val_pulls:
-                ngram_table.land(pull)
-            # Account for validation retrieval and uploads under the same timer as synchronous runs.
-            if infgram_pool is not None:
-                val_batches = [batch.resolve_infgram() for batch in val_batches]
-            # stop the clock
-            torch.cuda.synchronize()
-            training_time_ms += 1000 * (time.perf_counter() - t0)
-            model.eval()
-            val_loss = 0
-            with torch.no_grad():
-                for batch, pull in zip(val_batches, val_pulls):
-                    ngram_table.land(pull)
-                    val_loss += model(batch.inputs, batch.targets, batch.cum_seqlens, ngram_table.slots(pull, batch.ngram_ids),
-                                      training_manager.get_forward_args(), infgram_ids=batch.infgram_ids).mean()
-            val_loss /= val_steps
-            del val_batches, val_pulls
-            dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
-            digits = 7 if infgram is not None else 4
-            print0(f"step:{step}/{training_schedule.total_steps} val_loss:{val_loss:.{digits}f} train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms/max(step, 1):.2f}ms", console=True)
-            if infgram is not None:
-                elapsed = time.perf_counter() - timer_start
-                print0(f"Elapsed from training start through validation loss: {elapsed:.4f}s", console=True)
-            # The clock is stopped: flush the log and collect the loop's garbage here.
-            flush_log()
-            gc.collect()
-            model.train()
-            # start the clock again
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
+                # The checkpoint has no n-gram table: it is sharded across ranks and this saves rank 0 only.
+                if env.master_process and args.save_checkpoint:
+                    log = dict(step=step, code=code, model=model.state_dict(), optimizer=training_manager.get_state())
+                    directory = f"logs/{args.run_id}"
+                    if len(TRAINING_SEEDS) > 1:
+                        directory += f"/trial{trial + 1}_seed{seed}"
+                    os.makedirs(directory, exist_ok=True)
+                    torch.save(log, f"{directory}/state_step{step:06d}.pt")
+                # the last step only has the validation loop, so break to avoid training
+                break
 
-        if last_step:
-            # The checkpoint has no n-gram table: it is sharded across ranks and this saves rank 0 only.
-            if env.master_process and args.save_checkpoint:
-                log = dict(step=step, code=code, model=model.state_dict(), optimizer=training_manager.get_state())
-                os.makedirs(f"logs/{args.run_id}", exist_ok=True)
-                torch.save(log, f"logs/{args.run_id}/state_step{step:06d}.pt")
-            # the last step only has the validation loop, so break to avoid training
-            break
+            # --------------- TRAINING SECTION -----------------
+            train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, batches, deferred_gathers,
+                       step, uncompiled_model.lm_head_f8_col, prefetch_next=step + 1 < training_schedule.total_steps)
+            tail_averages.tick(step)
 
-        # --------------- TRAINING SECTION -----------------
-        train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, batches, deferred_gathers,
-                   step, uncompiled_model.lm_head_f8_col, prefetch_next=step + 1 < training_schedule.total_steps)
-        tail_averages.tick(step)
+            # logging, thinned to every PRINT_EVERY steps and the last two
+            if (step + 1) % PRINT_EVERY == 0 or step + 1 >= training_schedule.total_steps - 1:
+                approx_training_time_ms = training_time_ms + 1000 * (time.perf_counter() - t0)
+                print0(f"step:{step+1}/{training_schedule.total_steps} train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms/(step + 1):.2f}ms", console=True)
 
-        # logging, thinned to every PRINT_EVERY steps and the last two
-        if (step + 1) % PRINT_EVERY == 0 or step + 1 >= training_schedule.total_steps - 1:
-            approx_training_time_ms = training_time_ms + 1000 * (time.perf_counter() - t0)
-            print0(f"step:{step+1}/{training_schedule.total_steps} train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms/(step + 1):.2f}ms", console=True)
+        gc.enable()
+        if len(TRAINING_SEEDS) > 1:
+            row_prefetch.close()
+            del batches, row_prefetch, canon_mask_builder
 
-    gc.enable()
+    if len(TRAINING_SEEDS) > 1:
+        gc.unfreeze()
     if args.run_evals:
         model.eval()
         from evals import hellaswag
@@ -531,6 +700,8 @@ def run(infgram, infgram_pool, cleanup):
             """hellaswag's get_bigram_hash hook: pulls the tokens' n-gram rows into the model's cache and
             returns their cache slots, which the forward takes as bigram_input_seq. A collective: every
             rank must score the same number of sequences."""
+            if ngram_table is None:
+                return inputs.new_empty(0)
             return ngram_table.load_eval_batch(ngram_row_ids(inputs).to(env.device))
 
         hellaswag.evaluate(model=model, schedule_cfg=training_manager.get_forward_args(),

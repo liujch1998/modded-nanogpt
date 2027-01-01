@@ -4,34 +4,52 @@
 // for embedding. Only the additional sparse logit updates are stored here.
 class Neighbors {
 public:
+#ifdef INFGRAM_TRACK2
+    static constexpr int keep = 96;
+    static constexpr int scan = 160;
+    static constexpr int train_scan = 128;
+#else
     static constexpr int keep = 128;
 #ifdef INFGRAM_100B
     static constexpr int scan = 192;
 #else
     static constexpr int scan = 512;
 #endif
+#endif
+
+    // A generation occupies one range of slots. With fewer than 256
+    // suffixes per query, the smaller Track 2 table improves cache locality.
+#ifdef INFGRAM_TRACK2
+    using Entry = uint16_t;
+    static constexpr unsigned stride = 256;
+#else
+    using Entry = uint32_t;
+    static constexpr unsigned stride = 512;
+#endif
+
+    explicit Neighbors(int * = nullptr) {
+        // Unsigned subtraction detects a stale slot. Clear on wrap so
+        // no generation can reuse entries from an earlier query.
+        static_assert(scan <= stride);
+        if (!stamp) {
+            std::fill_n(slots.entry, 50304, 0);
+            stamp = slots.base = stride;
+        }
+    }
 
     void add(int id, int length) {
         ++hist[length];
-        // A stale entry is harmless. It is valid only if this query has
-        // already written that slot and the word in it matches. Each worker
-        // pays for initializing the map just once.
-        static thread_local uint16_t slot[50304]{};
-        int j = slot[id];
-        if (j >= n || words[j].id != id) {
+        unsigned j = slots.entry[id] - stamp;
+        if (j >= stride) {
             words[n] = {uint16_t(id), 1, uint16_t(length), 1};
-            slot[id] = n++;
+            slots.entry[id] = stamp + n++;
         } else {
             auto &w = words[j];
             ++w.votes;
             // Rank candidates by their total votes. In the confidence
             // label use just the votes from the longest matching context.
-            if (length > w.length) {
-                w.length = length;
-                w.strongest = 1;
-            } else if (length == w.length) {
-                ++w.strongest;
-            }
+            w.strongest = length > w.length ? 1 : w.strongest + (length == w.length);
+            w.length = std::max(w.length, uint16_t(length));
         }
     }
 
@@ -107,7 +125,35 @@ private:
         }
     };
 
+    struct Slots {
+        Entry base, entry[50304];
+    };
+    static Slots &local() {
+        static thread_local Slots slots{};
+        return slots;
+    }
+    Slots &slots = local();
+    Entry stamp = (slots.base += stride);
     Word words[scan];
     int hist[Link::cap + 1]{};
     int n = 0;
 };
+
+
+#ifdef INFGRAM_TRACK2
+// Defer the vote count to the GPU. Each entry is one unaggregated
+// (order, token) observation. The primary 20 IDs and their order stay intact.
+class RawVotes {
+    int *out;
+    int n = 0;
+public:
+    static constexpr int keep = Neighbors::scan;
+    explicit RawVotes(int *dest) : out(dest) {}
+    void add(int id, int length) {
+        out[n++] = (length << 16) | id;
+    }
+    void write(int, const int *, int *) {
+        std::fill(out + n, out + keep, -1);
+    }
+};
+#endif

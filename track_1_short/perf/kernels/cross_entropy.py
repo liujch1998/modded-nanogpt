@@ -24,6 +24,8 @@ import triton
 import triton.language as tl
 
 from track_1_short.perf.kernels.infgram_bias import shift_grad, shift_logits
+from track_1_short.config import TRACK2
+from track_1_short.perf.kernels.infgram_prior import BIGRAM_SCALE, TRIGRAM_SCALE
 
 from track_1_short.perf.kernels.transpose import transpose_copy
 
@@ -119,7 +121,18 @@ __global__ void ce_fwd_bwd_kernel(
     double A_param,
     double B_param,
     double C_param,
-    double grad_s_param)
+    double grad_s_param
+#ifdef INDEX_PRIOR
+    , const int* __restrict__ inputs
+    , const float* __restrict__ unigram
+    , const signed char* __restrict__ bigram
+    , const int* __restrict__ context
+    , const signed char* __restrict__ trigram
+#ifdef SAMPLED_PRIOR
+    , const unsigned short* __restrict__ candidates
+#endif
+#endif
+    )
 {
   constexpr int VEC_WIDTH = 8;
   constexpr int NUM_FULL_LOADS = VOCAB_SIZE / (BLOCK_SIZE * VEC_WIDTH);
@@ -145,15 +158,42 @@ __global__ void ce_fwd_bwd_kernel(
 
   float thread_sum = 0.0f;
 
+#ifdef INDEX_PRIOR
+  const auto* pair = bigram + (long long)inputs[blockIdx.x] * INDEX_WIDTH;
+  const int row = context[blockIdx.x];
+  const auto* triple = trigram + (long long)max(0, row) * INDEX_WIDTH;
+  struct __align__(16) Priors { float data[8]; };
+#ifdef SAMPLED_PRIOR
+  struct __align__(16) Columns { unsigned short data[8]; };
+#endif
+  // Gathered columns need more registers than contiguous vocabulary rows.
+  #pragma unroll 2
+#else
   #pragma unroll 25
+#endif
   for (int i = 0; i < NUM_LOADS; i++) {
     int idx = i * BLOCK_SIZE * VEC_WIDTH + threadIdx.x * VEC_WIDTH;
     if (i < NUM_FULL_LOADS || idx < VOCAB_SIZE) {
       CE_IN8_T result = *(CE_IN8_T*)(&block_logit_ptr[idx]);
+#ifdef INDEX_PRIOR
+      const auto base = *reinterpret_cast<const Priors*>(unigram + idx);
+#ifdef SAMPLED_PRIOR
+      const auto ids = *reinterpret_cast<const Columns*>(candidates + idx);
+#endif
+#endif
       __half8 result_sigmoid;
       #pragma unroll
       for (int k = 0; k < VEC_WIDTH; k++) {
         float tmp = CE_LOGIT_TO_F32(result[k]);
+#ifdef INDEX_PRIOR
+#ifdef SAMPLED_PRIOR
+        int col = ids.data[k];
+#else
+        int col = idx + k;
+#endif
+        tmp += base.data[k] + INDEX_SCALE * float(pair[col]);
+        if (row >= 0) tmp += TRI_SCALE * float(triple[col]);
+#endif
         tmp = sigmoid(tmp * inv_C + B_div_C);
         result_sigmoid[k] = __float2half(tmp);
       }
@@ -300,10 +340,16 @@ __global__ void ce_fwd_bwd_kernel(
 # nvrtc needs the CUDA headers; CUDA_HOME is what torch's own extension builder consults.
 CUDA_INCLUDE_DIRS = [os.path.join(os.environ.get("CUDA_HOME") or "/usr/local/cuda", "include")]
 
-def compile_ce_kernel(vocab_size: int):
+def compile_ce_kernel(vocab_size: int, *, use_prior=TRACK2):
     """ce_fwd_bwd_kernel for rows of `vocab_size` logits: VOCAB_SIZE is a compile-time constant of the
     source, and the fp16 sigmoid row lives in vocab_size * 2 bytes of shared memory."""
     decls = f"\nconstexpr int VOCAB_SIZE = {vocab_size};\nconstexpr int BLOCK_SIZE = {CE_KERNEL_BLOCK_SIZE};\n"
+    if use_prior:
+        decls += "#define INDEX_PRIOR\n"
+        if vocab_size != CE_KERNEL_VOCAB_SIZE:
+            decls += "#define SAMPLED_PRIOR\n"
+        decls += f"constexpr int INDEX_WIDTH = {CE_KERNEL_VOCAB_SIZE};\n"
+        decls += f"constexpr float INDEX_SCALE = {BIGRAM_SCALE}f, TRI_SCALE = {TRIGRAM_SCALE}f;\n"
     kernel = torch.cuda._compile_kernel(
         decls + CE_KERNEL_SOURCE,
         "ce_fwd_bwd_kernel",
@@ -331,14 +377,16 @@ def ce_fwd_bwd(
     B: float,
     C: float,
     grad_s: float,
+    prior: list[torch.Tensor],
 ) -> None:
     # prefix_weight is a 1-element fp32 device tensor the kernel reads, so the per-step schedule
     # value never becomes a graph constant (a Python float would recompile at every change).
+    assert len(prior) == (5 if TRACK2 else 0)
     ce_fwd_bwd_kernel(
         (n_rows, 1, 1),
         (CE_KERNEL_BLOCK_SIZE, 1, 1),
         (logits, targets, mtp_weights, prefix_targets, prefix_weight, losses, grad_input,
-         n_rows, n_predict, A, B, C, grad_s),
+         n_rows, n_predict, A, B, C, grad_s, *prior),
         shared_mem=CE_KERNEL_VOCAB_SIZE * 2,
     )
 
@@ -347,20 +395,22 @@ def _ce_logit_gemm(x_f8, w_col, x_s, w_s):
     """The lm_head GEMM, emitting the raw logit as an e4m3 byte; w_col must be column-major.
     torch._scaled_mm ignores scale_result for an fp8 out_dtype, so scale_a/scale_b descale the
     accumulator and the stored byte is the round-to-nearest e4m3 logit."""
+    # Allocate scalar scales on the GPU. Eager CUDA graph capture cannot
+    # copy the Python scalars from host tensors during the capture.
     return torch._scaled_mm(
         x_f8, w_col,
         out_dtype=torch.float8_e4m3fn,
-        scale_a=x_f8.new_tensor(x_s, dtype=torch.float32),
-        scale_b=x_f8.new_tensor(w_s, dtype=torch.float32),
+        scale_a=x_f8.new_full((), x_s, dtype=torch.float32),
+        scale_b=x_f8.new_full((), w_s, dtype=torch.float32),
         use_fast_accum=True,
     )
 
 def _ce_backward_gemms(grad_input, w_f8_row, x_f8, x_s, w_s, grad_s):
     """dx = grad @ W.T and the bf16 weight grad dW = x.T @ grad, both from fp8 operands."""
     n_rows, n_cols = grad_input.shape
-    x_scale = grad_input.new_tensor(x_s, dtype=torch.float32)
-    w_scale = grad_input.new_tensor(w_s, dtype=torch.float32)
-    grad_scale = grad_input.new_tensor(grad_s, dtype=torch.float32)
+    x_scale = grad_input.new_full((), x_s, dtype=torch.float32)
+    w_scale = grad_input.new_full((), w_s, dtype=torch.float32)
+    grad_scale = grad_input.new_full((), grad_s, dtype=torch.float32)
 
     grad_x = torch._scaled_mm(
         grad_input, w_f8_row.T,
@@ -392,7 +442,7 @@ class FusedSoftcappedCrossEntropy(torch.autograd.Function):
     grad_output: the kernel already folded the gradient of loss.sum() into grad_input."""
     @staticmethod
     def forward(ctx, x, targets, mtp_weights, prefix_targets, prefix_weight, lm_head_weight,
-                w_f8_col, w_f8_row, x_s, w_s, grad_s, hint_ids=None, cells=None, bias=None):
+                w_f8_col, w_f8_row, x_s, w_s, grad_s, hint_ids=None, cells=None, bias=None, prior=None):
         x_f8 = x.div(x_s).to(torch.float8_e4m3fn)
         # w_f8_col.T is contiguous, so this is a zero-copy column-major view.
         logits = _ce_logit_gemm(x_f8, w_f8_col.T.contiguous().T, x_s, w_s)
@@ -405,7 +455,7 @@ class FusedSoftcappedCrossEntropy(torch.autograd.Function):
         grad_input = torch.empty((n_rows, n_cols), dtype=torch.float8_e5m2, device=logits.device)
         ce_fwd_bwd(logits.contiguous(), targets.contiguous(), mtp_weights.contiguous(),
                    prefix_targets.contiguous(), prefix_weight.reshape(1).to(torch.float32).contiguous(),
-                   losses, grad_input, n_rows, n_predict, SOFTCAP_A, SOFTCAP_B, SOFTCAP_C, grad_s)
+                   losses, grad_input, n_rows, n_predict, SOFTCAP_A, SOFTCAP_B, SOFTCAP_C, grad_s, prior or [])
 
         # The backward's second operand needs w_f8.T column-major, i.e. the row-major cache.
         db = None if bias is None else shift_grad(grad_input, hint_ids, groups, None, grad_s, bias.numel())
@@ -419,7 +469,7 @@ class FusedSoftcappedCrossEntropy(torch.autograd.Function):
         x_s, w_s, grad_s = ctx.scales
         grad_x, grad_w = _ce_backward_gemms(grad_input, w_f8_row, x_f8, x_s, w_s, grad_s)
         # One slot per forward input; grad_w lands on lm_head_weight.
-        return grad_x, None, None, None, None, grad_w, None, None, None, None, None, None, None, db
+        return grad_x, None, None, None, None, grad_w, None, None, None, None, None, None, None, db, None
 
 
 # -----------------------------------------------------------------------------

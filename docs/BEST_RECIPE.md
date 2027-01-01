@@ -1,6 +1,6 @@
 # Infgram recipes for Tracks 1 and 2
 
-[Track 1 · 50 steps](#measured-results) · [Track 2 · 230 steps](#track-2-results)
+[Track 1 · 50 steps](#measured-results) · [Track 2 · 56 steps](#optimized-track-2-recipe) · [230-step baseline](#track-2-results)
 
 ## Track 1 preset
 
@@ -285,3 +285,395 @@ retrieval for validation.
 > positions (14.46%) retained matches at least 64 tokens long. At 99.59% of those positions,
 > all 20 votes matched the target. A single occurrence can supply all 20 votes. These results
 > measure performance with this index and cannot establish a held-out speedrun record.
+
+## Optimized Track 2 recipe
+
+The median training timer fell from **2.918 s to 0.5235 s** (5.57×) and the median from
+training start through validation fell from **6.422 s to 0.8618 s** (7.45×). Mean validation loss
+was **2.913973** over six compiled runs. For repeated launches, eager capture reached
+the result in **37.06 s** from process start, including warmup and validation.
+
+In the [32-seed comparison](#step-count-and-accuracy), 56 steps was the fastest
+schedule with every loss below 2.92. Use 60 steps for a lower mean loss, or
+[direct lookup](#six-seeds-with-empty-caches) to avoid building the link cache
+for a short experiment.
+
+`INFGRAM_RECIPE=track2` targets **2.92** on the same 10,485,760 validation targets as the
+[230-step baseline](#track-2-results). It takes **56 steps** on eight H100s, with 98,304 training
+tokens per step and 5,505,024 total. The Track 1 preset stays at 50 steps.
+
+> [!IMPORTANT]
+> The local 100B index contained 99.970% of the sampled validation spans. Method 5
+> applies the same exclusion on both splits. Longer matches remain, as the
+> [overlap audit](#track-2-results) shows. The new count tables also use the
+> entire index. Discounting counts by one does not remove a particular document.
+> These results cannot establish a held-out speedrun record.
+
+### Run the optimized recipe
+
+Start in the repository root with the same dependencies, cached attention kernel, FineWeb shards
+and local GPT-2 index as [Track 1](#run-the-preset). The launcher uses all eight local GPUs.
+The 100B index has 102,833,259,466 tokens and takes 670.40 GiB of host memory while resident.
+
+```bash
+export CUDA_HOME=/usr/local/cuda
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+export DATA_PATH="$PWD"
+export INFGRAM_EMB=1 INFGRAM_RECIPE=track2
+export INFGRAM_INDEX=/data/jiacheng/v5_fineweb_100b_gpt2
+export INFGRAM_METHOD_TRAIN=5 INFGRAM_METHOD_EVAL=5 INFGRAM_PREFETCH=1
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MALLOC_ARENA_MAX=2 HF_HUB_OFFLINE=1
+unset NUM_SCHEDULED_ITERATIONS INFGRAM_THREADS TRACK2_GPU_LINKS
+```
+
+For the shortest training timer, use the compiled trainer and a private cache on local tmpfs.
+The first run fills it with index-derived data. Later seeds can reuse the same directory
+and compiler artifacts. Every seed starts training and scoring from scratch.
+
+```bash
+export INFGRAM_LINK_CACHE="$(mktemp -d /dev/shm/wolf-track2.XXXXXXXX)"
+TRACK2_EAGER=0 TRAIN_SEED=601 bash run.sh
+# Eager capture with the same cache cuts setup time on repeated launches.
+TRACK2_EAGER=1 TRAIN_SEED=601 bash run.sh
+```
+
+For a single launch with no prebuilt link tables, set `TRACK2_EAGER=1` and leave
+`INFGRAM_LINK_CACHE` unset. This captures CUDA graphs from eager PyTorch, builds a
+3.06 GiB shared prefix directory and searches the suffix array directly. It still
+builds the 31.41 GiB of index priors on the GPUs during setup.
+
+```bash
+env -u INFGRAM_LINK_CACHE TRACK2_EAGER=1 TRAIN_SEED=42 bash run.sh
+```
+
+For a first run with GCC and Triton 3.6, the optional
+[launcher](../track_1_short/perf/precompile_triton.py) precompiles the Python and CUDA
+headers once for all eight ranks. It sets `-O0` on the generated C argument wrappers only.
+The GPU kernels use the same compilation settings. The helper uses a
+private temporary directory for the header and removes it at exit.
+
+```bash
+env -u INFGRAM_LINK_CACHE TRACK2_EAGER=1 TRAIN_SEED=42 python -m track_1_short.perf.precompile_triton
+```
+
+With a cache directory, both modes use packed links. Without a cache directory, the compiled
+trainer still builds temporary links each time.
+The full cache takes 612.28 GiB, including 31.41 GiB of static priors. Budget about
+1.4 TiB of host memory for a cached run. The cache uses a directory of 32 files
+for this index. It becomes visible to subsequent launches only after all ranks finish.
+The GPU builder requires eight peer-accessible Hopper GPUs and enough free device
+memory before allocating the model. `TRACK2_GPU_LINKS=0` selects CPU construction.
+Once all runs have finished, the private cache directory can be removed.
+
+### What changes in the 56-step run
+
+* The 256-wide, two-head transformer uses 768-wide MLPs, keeps the value embeddings
+  at positions 8 and 10 and drops the learned hashed n-gram table. Attention and
+  MLP blocks run at positions 0, 3, 8 and 10. The residual stream retains the skip
+  connection and the mid-network hint injection. The schedule has 52 main steps and
+  four full-vocabulary extension steps. The cached setup uses 10 lookup
+  threads per rank on this 128-thread host. Direct lookup uses 16 per rank.
+* All 20 primary method-5 IDs remain available. The auxiliary scan considers up to
+  128 suffixes in training and 160 in validation, with a shorter scan for very short
+  or long unanimous matches. For large intervals it reads groups of eight adjacent suffixes
+  around evenly spaced midpoints to share cache lines. It keeps up to 96 distinct suggestions
+  and 32 recent tokens. The upload stream counts the extra votes on the GPU.
+* The trainer builds index statistics from raw tokens before timing. These include
+  pair counts at distances 1–4, full-vocabulary continuations for the 126,976 most
+  frequent consecutive pairs, and eight compressed tables. Each compressed table
+  uses 2,097,152 two-token contexts and 2,048 output buckets. The two input spacings
+  and four prediction distances share the same four-bit encoding.
+* Warmup uses training inputs with placeholder hints and empty priors. The trainer
+  restores the initial parameters and optimizer state.
+  On the clock, the trainer combines pair log-ratios at four distances and projects
+  incoming and outgoing associations onto this seed’s random token vectors. Each
+  token then aggregates representations of neighbors in the opposite direction.
+  Whitening keeps common directions from dominating the token embeddings.
+  The clock also covers mask construction and all training and validation lookups.
+  The launch measurements include the cost of constructing or loading the static
+  count tables and search structures. The training timer excludes that work.
+* Training adds unigram, bigram and trigram terms inside the loss kernel.
+  The bigram and trigram log-ratio weights are 0.7 and 0.5. The learning rate
+  decays to 80% of its starting value over the second half of the schedule.
+  Adam uses squared decay factors except for the value embeddings, which follow
+  a four-step update cycle. Auxiliary prediction weights are scaled by 0.7.
+* Validation combines the neural scores, retrieved votes and static priors before the softcap.
+  Secondary votes use their agreement with primary votes, concentration and
+  match length to account for shared evidence.
+  The model stores neural logits in FP8, applies the canonical tokenizer mask and normalizes
+  in FP32 over all 50,304 columns in blocks of 65,536 tokens. The scoring coefficients
+  were developed on FineWeb training shards 3, 8, 13 and 19. Pilot runs on the benchmark
+  split guided recipe selection.
+
+### Wall time by launch mode
+
+The **training timer** is the final `train_time` printed with `val_loss`. The step-56
+progress update comes before finalization. **Through loss** starts with training and adds
+full validation. The last two columns start at process launch and include warmup. Exit
+also includes teardown. Each row gives the median for the indicated launches.
+
+| Mode | Runs | Training timer | Through loss | Launch to loss | Launch to exit |
+|---|---:|---:|---:|---:|---:|
+| Compiled, empty caches | 1 | 0.6680 s | 1.0066 s | 304.09 s | 316.54 s |
+| Compiled, reused caches | 5 | 0.5180 s | 0.8557 s | 78.25 s | 90.03 s |
+| Eager, reused caches | 6 | 0.5695 s | 0.9178 s | 37.06 s | 47.89 s |
+| Direct, empty caches | 1 | 4.9500 s | 5.2889 s | 109.77 s | 117.90 s |
+| Direct, empty caches and precompiled headers | 1 | 4.9970 s | 5.3362 s | 82.99 s | 91.20 s |
+
+The first compiled launch (seed 601) built the link tables and started with empty
+Inductor and Triton directories. The other five compiled runs and all six eager runs
+reused those caches. The [230-step baseline](#track-2-results) took 171.80 s from
+launch to loss with warm caches. The 56-step recipe took 78.25 s compiled and
+37.06 s with eager capture (4.64× faster than the earlier baseline).
+
+The two direct launches used seed 42, separate empty compiler directories and no link
+cache. They scored 2.9112978 and 2.9112682 respectively. Header preparation is
+included in the last row. In these two launches, precompiling the headers cut
+26.78 s from startup through loss. Both runs are outside the confirmation statistics.
+
+All launches used the same eight H100 80 GB GPUs, Python 3.12, PyTorch 2.10.0+cu128
+and Triton 3.6.0. The external index was resident in the host page cache. Every run
+verified residency. The times exclude downloading data and constructing the original
+suffix index. The earlier baseline also locked the index in memory for its fresh run.
+
+### Schedule selection
+
+The first 66-step pilot met the target on two of six launches with seeds 401–406.
+Its mean loss was 2.9232307 and its median training timer was 0.575 s.
+
+The subsequent screening covered 6,038 runs across 1,370 configurations, including
+repeated timing trials in reused processes. That search repeatedly used the same
+validation split. For six screening seeds, reducing the chosen recipe from 56 to 54
+steps saved 14 ms on the median timer and raised mean loss from 2.91176 to 2.91724.
+The 56-step schedule gives more headroom.
+
+An initial confirmation on seeds 501–506 with 12 threads per rank gave mean loss
+2.911472, a median training timer of 0.566 s and 0.9076 s through loss. The final
+runtime changes initialize weights on the GPU, allow several seeds per launch, and
+use 10 lookup threads per rank with the cache. In 16 paired trials with compiled
+training, 10 threads beat 12 in 13 pairs and saved a median 31.5 ms. The GPU uses
+a different random number stream, so identical seeds across versions can give
+different initial weights.
+The final confirmation uses new seeds and excludes all earlier trials.
+
+### Per-seed measurements
+
+Each run started eight new processes. The schedule, index, input stream, target count
+and scoring rule were fixed before testing these seeds.
+
+| Seed | Compiled loss | Timer | Through loss | Eager loss | Timer | Through loss |
+|---:|---:|---:|---:|---:|---:|---:|
+| 601 | 2.9133692 | 0.668 s | 1.0066 s | 2.9135418 | 0.551 s | 0.8888 s |
+| 602 | 2.9150383 | 0.531 s | 0.8689 s | 2.9144044 | 0.578 s | 0.9163 s |
+| 603 | 2.9181612 | 0.510 s | 0.8493 s | 2.9139161 | 0.561 s | 0.8994 s |
+| 604 | 2.9109416 | 0.529 s | 0.8679 s | 2.9105830 | 0.581 s | 0.9192 s |
+| 605 | 2.9156673 | 0.518 s | 0.8557 s | 2.9138966 | 0.560 s | 0.9365 s |
+| 606 | 2.9106624 | 0.516 s | 0.8540 s | 2.9122822 | 0.589 s | 0.9275 s |
+
+| Capture | At or below 2.92 | Mean loss | Sample SD | Highest loss | 99% upper bound | One-sided p |
+|---|---:|---:|---:|---:|---:|---:|
+| Compiled | 6/6 | 2.9139733 | 0.0029004 | 2.9181612 | 2.9179576 | 0.001901 |
+| Eager | 6/6 | 2.9131040 | 0.0014284 | 2.9144044 | 2.9150662 | 3.805e-05 |
+
+Each row uses a one-sided, one-sample t-test against a mean of 2.92 with a lower
+alternative. The upper bound is for the mean across seeds on these fixed data.
+The test cannot resolve the index overlap described above.
+
+### Six seeds in one launch
+
+To measure several seeds with one warmup, pass comma-separated integers in
+`TRAIN_SEED`. Use the same environment and link cache as for a single cached run.
+
+```bash
+TRACK2_EAGER=1 TRAIN_SEED=601,602,603,604,605,606 bash run.sh
+```
+
+Every seed gets new parameters, an empty optimizer, fresh tail averages and new data
+loaders. The workers reuse the index, read-only statistics, memory buffers and CUDA
+graphs. The trainer checks graph addresses after each reset and reruns the timed
+projection, mask construction, retrieval, training and validation. GPU reductions can
+still give small differences when repeating a seed.
+
+| Mode | Six process launches | One launch | Through sixth loss | Speedup | Mean loss | Highest loss |
+|---|---:|---:|---:|---:|---:|---:|
+| Compiled | 541.69 s | 97.44 s | 84.08 s | 5.56× | 2.913027 | 2.916947 |
+| Eager | 286.00 s | 52.35 s | 40.91 s | 5.46× | 2.912767 | 2.914933 |
+
+The first two timing columns include setup and teardown with reusable caches. For
+each mode the separate-launch total sums the runs for seeds 602–606 and a new cached
+run for seed 601. The one-launch column covers all six seeds including resets.
+These extra runs are excluded from the per-seed confirmation statistics.
+
+### Six seeds with empty caches
+
+These two eager launches started with separate empty compiler directories and no
+prebuilt links. Both used the precompiled-header launcher, the resident index and
+seeds 601–606. Each row represents a single process launch, including header preparation.
+
+| Lookup | First result | Sixth result | Exit | At or below 2.92 | Mean loss |
+|---|---:|---:|---:|---:|---:|
+| Direct | 83.73 s | 110.99 s | 119.24 s | 6/6 | 2.912747 |
+| Build links on eight GPUs | 147.94 s | 152.30 s | 163.75 s | 6/6 | 2.913176 |
+
+For six seeds with empty caches, direct lookup reached the sixth loss
+41.315 s sooner. Building packed links pays the construction cost once and leaves
+the tables available for later launches.
+
+### Step count and accuracy
+
+Seven more compiled launches used the same 32 new seeds (701–732). Each launch shared
+a warmup and ran the seeds in order, resetting the model and optimizer each time.
+We tested 58, 52, 56, 60 and 54 steps in order, then added 53 and 55 steps to check
+the boundary. Each row gives median times and a one-sided 99% upper bound for
+that schedule’s mean loss.
+These runs are separate from the six independent launches above.
+
+| Steps | Main steps | At or below 2.92 | Mean loss | Highest loss | 99% upper bound | Timer | Through loss |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 52 | 48 | 14/32 | 2.920267 | 2.923605 | 2.921095 | 0.5000 s | 0.8397 s |
+| 53 | 49 | 25/32 | 2.918364 | 2.922891 | 2.919246 | 0.4820 s | 0.8207 s |
+| 54 | 50 | 31/32 | 2.917472 | 2.921985 | 2.918192 | 0.5090 s | 0.8481 s |
+| 55 | 51 | 30/32 | 2.915744 | 2.926029 | 2.916973 | 0.5320 s | 0.8712 s |
+| 56 | 52 | 32/32 | 2.912202 | 2.917317 | 2.913031 | 0.5315 s | 0.8707 s |
+| 58 | 54 | 27/32 | 2.912767 | 2.929206 | 2.915493 | 0.5375 s | 0.8763 s |
+| 60 | 56 | 32/32 | 2.904314 | 2.908899 | 2.905307 | 0.5400 s | 0.8789 s |
+
+**53 steps** gave the shortest median timer in this comparison among schedules
+that met the mean-loss criterion. Seven of the 32 seeds exceeded 2.92.
+[Fresh launches](#independent-check-of-the-53-step-schedule) did not repeat the gain.
+The **56-step default** was the fastest schedule with 32 of 32 passes.
+**60 steps** reduced mean loss by 0.00789 relative to 56 steps.
+The 99% paired confidence interval for that reduction was 0.00718–0.00859.
+The difference between their median training timers was 8.5 ms. Timings can
+vary by launch, so small gaps may change across machines or repeats.
+
+Set `NUM_SCHEDULED_ITERATIONS` to the main-step count in the second column.
+The trainer adds four extension steps. For example, to run 60 total steps
+with the same cached setup, use
+
+```bash
+NUM_SCHEDULED_ITERATIONS=56 TRACK2_EAGER=0 TRAIN_SEED=701 bash run.sh
+```
+
+### Independent check of the 53-step schedule
+
+Among schedules with one-sided p < 0.01 in the 32-seed comparison, **53 steps**
+had the shortest median timer. The sweep used known benchmark data for selection.
+To check that choice separately, eight more compiled launches used seeds 801–808
+and reused the compiler and link caches. Only the step count and seed changed from
+the default cached command.
+
+```bash
+NUM_SCHEDULED_ITERATIONS=49 TRACK2_EAGER=0 TRAIN_SEED=801 bash run.sh
+```
+
+| Seed | Loss | Timer | Through loss | Launch to loss |
+|---:|---:|---:|---:|---:|
+| 801 | 2.9181323 | 0.513 s | 0.8516 s | 77.88 s |
+| 802 | 2.9190919 | 0.538 s | 0.8768 s | 78.79 s |
+| 803 | 2.9166980 | 0.543 s | 0.8824 s | 79.72 s |
+| 804 | 2.9175775 | 0.534 s | 0.8722 s | 77.34 s |
+| 805 | 2.9204044 | 0.526 s | 0.8786 s | 79.59 s |
+| 806 | 2.9202104 | 0.531 s | 0.8693 s | 78.64 s |
+| 807 | 2.9190962 | 0.537 s | 0.8846 s | 79.11 s |
+| 808 | 2.9181092 | 0.512 s | 0.8508 s | 77.51 s |
+
+On these independent launches, 6/8 losses were at or below 2.92.
+Mean loss was **2.9186650** (sample SD 0.0012776, upper 99% bound
+2.9200192, one-sided p = 0.01062). The median timer was
+**0.5325 s**, and the median through validation was
+**0.8745 s**. The launch-to-loss median was
+78.72 s. The eight-launch test missed the p < 0.01 criterion.
+It also did not reproduce the timing advantage. The [56-step default](#optimized-track-2-recipe)
+had a shorter median timer and more margin below 2.92 in independent launches.
+
+A separate compiled launch used seeds 901–932 with one warmup. This second sample
+size was fixed before either follow-up began. Of these 32 runs, 26 finished at or below
+2.92. Mean loss was **2.9185425** (sample SD 0.0019472, upper 99% bound
+2.9193868, one-sided p = 9.486e-05). The median timer was 0.4830 s
+and the median through validation was 0.8227 s. These results reproduced the
+shorter timer in the shared process. The two samples are reported separately.
+
+### Sensitivity to the scoring data
+
+With the recipe fixed, four extra runs used seed 601 and eager capture. Each trained
+on the same prefix as the standard run, then scored 10,485,760 targets from a separate
+FineWeb training shard. These samples were outside the training prefix and the four shards
+used to develop the scoring coefficients. None is a clean test set for this index.
+
+For each slice, the audit searched the index for non-overlapping 64-token input spans
+without a document boundary. The percentages count spans present at least once and
+at least twice before any retrieval exclusions.
+
+| Scoring slice | Spans checked | In index | At least twice | Loss |
+|---|---:|---:|---:|---:|
+| Validation | 148,860 | 99.970% | 15.950% | 2.9135418 |
+| Training shard 10 | 148,581 | 99.974% | 14.461% | 3.0060279 |
+| Training shard 12 | 148,948 | 99.948% | 13.759% | 3.0015595 |
+| Training shard 14 | 148,409 | 99.967% | 12.633% | 3.0641711 |
+| Training shard 17 | 149,094 | 99.941% | 14.271% | 2.9378216 |
+
+The extra runs have a mean loss of 3.002395. They are outside
+the benchmark statistics. Loss varies across slices even when the fraction of spans in the
+index is similar.
+
+### Correctness checks
+
+The reference loader and the optimized loader returned identical input IDs, target
+IDs and attention boundaries for all eight rank slices of the 56-step training
+schedule and all five validation batches. Direct suffix search, packed links,
+the compressed inverse and GPU voting agreed on all 2,494,562,304 output fields.
+Additional tests covered modified and repeated sequences and checked whether a
+change at one position could affect an earlier lookup.
+
+The GPU copies of the 31.41 GiB of priors matched the shared table on all eight
+devices. All 503 checksums covering the cached priors also matched the earlier
+independent build and the new cold start with eager capture. These checks verify
+the implementation on this index. The overlap with validation remains.
+
+## Timing variation across Track 2 cache builds
+
+Repeating the 56-step compiled run with a rebuilt cache gave **0.4495 s** on the
+training timer and **0.7879 s** through validation. The first six launches
+gave 0.5235 s and 0.8618 s. The second group used the same six seeds and fresh processes,
+with the cache from the [eager build](#six-seeds-with-empty-caches) ready for all six launches.
+The first group included one cold launch. Its five warm launches had a median timer of 0.5180 s.
+
+| Seed | Loss | Timer | Through loss | Launch to loss |
+|---:|---:|---:|---:|---:|
+| 601 | 2.9195113 | 0.440 s | 0.7782 s | 77.12 s |
+| 602 | 2.9132812 | 0.444 s | 0.7821 s | 76.10 s |
+| 603 | 2.9177783 | 0.447 s | 0.7854 s | 76.00 s |
+| 604 | 2.9114494 | 0.452 s | 0.7904 s | 74.76 s |
+| 605 | 2.9142327 | 0.460 s | 0.7985 s | 76.64 s |
+| 606 | 2.9126732 | 0.490 s | 0.8289 s | 75.15 s |
+
+All six repeats passed. Mean loss was **2.9148210**, with sample SD 0.0031446,
+an upper one-sided 99% bound of 2.9191408 and p = 0.00499. The two groups
+are separate estimates for the same seeds. The executable code was unchanged.
+
+### Host memory placement
+
+The host has two NUMA nodes. We repeated the 32-seed comparison at 56 steps on three
+additional cache builds, using seeds 701–732 and a shared warmup for each. The same
+compiled command ran after each build. Only the third build requested interleaved
+allocation across both nodes. The fourth returned to the default allocation policy.
+All cached prior tables matched the original checksums.
+
+The first two percentages estimate the share of the inverse and link tables on NUMA
+node 0. We sampled pages in each of the 32 cache files. The first cache was released
+before the placement study, so there is no measurement for that row.
+
+| Cache build | Inverse on node 0 | Links on node 0 | At or below 2.92 | Mean loss | Timer | Through loss |
+|---|---:|---:|---:|---:|---:|---:|
+| Original | — | — | 32/32 | 2.912202 | 0.5315 s | 0.8707 s |
+| Rebuilt | 78.3% | 27.0% | 32/32 | 2.912308 | 0.4365 s | 0.7763 s |
+| Interleaved | 50.0% | 50.0% | 32/32 | 2.912155 | 0.4565 s | 0.7954 s |
+| Default again | 58.5% | 49.4% | 32/32 | 2.912131 | 0.4680 s | 0.8070 s |
+
+The interleaved build took 109.38 s to construct the links versus 68.29 s for
+the next default build. Its 0.4565 s median timer fell between the two recent
+default builds (0.4365 s and 0.4680 s). We kept the default allocation policy.
+With one 32-seed launch per build and no placement sample for the first cache,
+the cause of the timing change is uncertain. Repeat measurements across cache
+builds before attributing a small speedup to a change in the trainer.

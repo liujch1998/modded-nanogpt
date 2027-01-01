@@ -5,7 +5,11 @@
 // this segment, and how common it is in the corpus. No target IDs are read.
 class RecentTokens {
 public:
+#ifdef INFGRAM_TRACK2
+    static constexpr int capacity = 32;
+#else
     static constexpr int capacity = 64;
+#endif
     static constexpr int cutoff = 10;
 
     void update(const int *input, int t, int count, int frequency, int *out) {

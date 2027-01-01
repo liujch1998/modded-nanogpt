@@ -26,7 +26,11 @@ struct Request {
             int length = bounds[i + 1] - bounds[i];
             // Split long validation documents by query position so that
             // workers can return to training promptly between jobs.
+#ifdef INFGRAM_TRACK2
+            const int limit = validation ? 768 : 512;
+#else
             const int limit = validation ? 1024 : length;
+#endif
             for (int from = 0; from < length; from += limit) {
                 segments.push_back({bounds[i], length, from, std::min(length, from + limit)});
             }
@@ -72,8 +76,10 @@ class LookupPool {
 
             int error = 0;
             try {
-                error = !index.segment(task->input + span.start, span.length, task->method, support,
-                                       minimum, task->output + i64(span.start) * columns, span.from, span.stop);
+                Index reader = index;
+                reader.validation = task->validation;
+                error = !reader.segment(task->input + span.start, span.length, task->method, support,
+                                        minimum, task->output + i64(span.start) * columns, span.from, span.stop);
             } catch (...) {
                 error = 2;
             }
@@ -124,9 +130,15 @@ public:
 extern "C" LookupPool *create_pool(const uint16_t *tokens, const uint8_t *table, i64 count, int width,
                                    int support, int minimum, int n, int reserved, int spare,
                                    int match_info, const uint8_t *directory, const Link *links, const uint8_t *minima,
-                                   const uint32_t *inverse) {
+                                   const uint8_t *inverse, int inverse_width, int raw_votes) {
     try {
-        Index index{tokens, table, count, width, match_info != 0, directory, links, minima, inverse};
+        Index index{tokens, table, count, width, match_info != 0, directory, links, minima, inverse, inverse_width};
+#ifdef INFGRAM_TRACK2
+        if (raw_votes && (!match_info || support != 20)) return nullptr;
+        index.raw_votes = raw_votes != 0;
+#else
+        if (raw_votes) return nullptr;
+#endif
         auto pool = std::make_unique<LookupPool>(index, support, minimum, reserved, spare);
         pool->start(n);
         return pool.release();
