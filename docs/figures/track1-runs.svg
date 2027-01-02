@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="599" viewBox="0 0 1040 599" role="img" aria-labelledby="title description">
+  <title id="title">Track 1 at 50 steps with the 100B index</title>
+  <desc id="description">The training timer was under a second for all five warm pilots. Both fresh processes took over a second on this timer. Six of the seven final losses were below 3.28.</desc>
+  <rect x="0" y="0" width="1040" height="599" fill="#FFFFFF"/>
+  <text x="32" y="44" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#435B70">Seed</text>
+  <text x="325" y="44" font-family="DejaVu Sans,Arial,sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#142B40">Training timer (s)</text>
+  <text x="796" y="44" font-family="DejaVu Sans,Arial,sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#142B40">Final validation loss</text>
+  <line x1="32" x2="1008" y1="64" y2="64" stroke="#CDDAE3" stroke-width="1.5"/>
+  <rect x="32" y="79" width="976" height="43" fill="#F2F6FA" rx="4"/>
+  <text x="46" y="108" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#435B70">Warm pilots</text>
+  <rect x="32" y="390" width="976" height="43" fill="#F2F6FA" rx="4"/>
+  <text x="46" y="420" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#435B70">Fresh processes</text>
+  <line x1="606.0" x2="606.0" y1="122" y2="385" stroke="#D4E1EA" stroke-width="1.4"/>
+  <line x1="606.0" x2="606.0" y1="433" y2="545" stroke="#D4E1EA" stroke-width="1.4"/>
+  <text x="606.0" y="580" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="19" font-weight="400" text-anchor="middle" fill="#435B70">3.272</text>
+  <line x1="694.0" x2="694.0" y1="122" y2="385" stroke="#D4E1EA" stroke-width="1.4"/>
+  <line x1="694.0" x2="694.0" y1="433" y2="545" stroke="#D4E1EA" stroke-width="1.4"/>
+  <text x="694.0" y="580" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="19" font-weight="400" text-anchor="middle" fill="#435B70">3.274</text>
+  <line x1="782.0" x2="782.0" y1="122" y2="385" stroke="#D4E1EA" stroke-width="1.4"/>
+  <line x1="782.0" x2="782.0" y1="433" y2="545" stroke="#D4E1EA" stroke-width="1.4"/>
+  <text x="782.0" y="580" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="19" font-weight="400" text-anchor="middle" fill="#435B70">3.276</text>
+  <line x1="870.0" x2="870.0" y1="122" y2="385" stroke="#D4E1EA" stroke-width="1.4"/>
+  <line x1="870.0" x2="870.0" y1="433" y2="545" stroke="#D4E1EA" stroke-width="1.4"/>
+  <text x="870.0" y="580" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="19" font-weight="400" text-anchor="middle" fill="#435B70">3.278</text>
+  <line x1="958.0" x2="958.0" y1="122" y2="385" stroke="#A64B0C" stroke-width="2" stroke-dasharray="6 4"/>
+  <line x1="958.0" x2="958.0" y1="433" y2="545" stroke="#A64B0C" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="958.0" y="580" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="19" font-weight="400" text-anchor="middle" fill="#A64B0C">3.280</text>
+  <line x1="149.0" x2="149.0" y1="122" y2="385" stroke="#D4E1EA" stroke-width="1.4"/>
+  <line x1="149.0" x2="149.0" y1="433" y2="545" stroke="#D4E1EA" stroke-width="1.4"/>
+  <text x="149.0" y="580" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="19" font-weight="400" text-anchor="middle" fill="#435B70">0.7</text>
+  <line x1="214.0" x2="214.0" y1="122" y2="385" stroke="#D4E1EA" stroke-width="1.4"/>
+  <line x1="214.0" x2="214.0" y1="433" y2="545" stroke="#D4E1EA" stroke-width="1.4"/>
+  <text x="214.0" y="580" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="19" font-weight="400" text-anchor="middle" fill="#435B70">0.8</text>
+  <line x1="279.0" x2="279.0" y1="122" y2="385" stroke="#D4E1EA" stroke-width="1.4"/>
+  <line x1="279.0" x2="279.0" y1="433" y2="545" stroke="#D4E1EA" stroke-width="1.4"/>
+  <text x="279.0" y="580" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="19" font-weight="400" text-anchor="middle" fill="#435B70">0.9</text>
+  <line x1="344.0" x2="344.0" y1="122" y2="385" stroke="#A64B0C" stroke-width="2" stroke-dasharray="6 4"/>
+  <line x1="344.0" x2="344.0" y1="433" y2="545" stroke="#A64B0C" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="344.0" y="580" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="19" font-weight="400" text-anchor="middle" fill="#A64B0C">1.0</text>
+  <line x1="409.0" x2="409.0" y1="122" y2="385" stroke="#D4E1EA" stroke-width="1.4"/>
+  <line x1="409.0" x2="409.0" y1="433" y2="545" stroke="#D4E1EA" stroke-width="1.4"/>
+  <text x="409.0" y="580" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="19" font-weight="400" text-anchor="middle" fill="#435B70">1.1</text>
+  <line x1="474.0" x2="474.0" y1="122" y2="385" stroke="#D4E1EA" stroke-width="1.4"/>
+  <line x1="474.0" x2="474.0" y1="433" y2="545" stroke="#D4E1EA" stroke-width="1.4"/>
+  <text x="474.0" y="580" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="19" font-weight="400" text-anchor="middle" fill="#435B70">1.2</text>
+  <text x="344.0" y="108" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#A64B0C">1 second</text>
+  <text x="991" y="108" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="end" fill="#A64B0C">3.28 target</text>
+  <text x="61" y="161" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">42</text>
+  <circle cx="933.57" cy="154" r="8.5" fill="#116399" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="829.57" y="143" width="89" height="23" fill="#FFFFFF"/>
+  <text x="916.57" y="161" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="end" fill="#116399">3.27944</text>
+  <circle cx="181.92" cy="154" r="8.5" fill="#116399" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="196.92" y="143" width="64" height="23" fill="#FFFFFF"/>
+  <text x="198.92" y="161" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="start" fill="#116399">0.751</text>
+  <text x="61" y="212" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">43</text>
+  <circle cx="657.64" cy="205" r="8.5" fill="#116399" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="672.64" y="194" width="89" height="23" fill="#FFFFFF"/>
+  <text x="674.64" y="212" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="start" fill="#116399">3.27317</text>
+  <circle cx="158.14" cy="205" r="8.5" fill="#116399" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="173.14" y="194" width="64" height="23" fill="#FFFFFF"/>
+  <text x="175.14" y="212" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="start" fill="#116399">0.714</text>
+  <text x="61" y="263" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">44</text>
+  <circle cx="907.06" cy="256" r="8.5" fill="#116399" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="803.06" y="245" width="89" height="23" fill="#FFFFFF"/>
+  <text x="890.06" y="263" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="end" fill="#116399">3.27884</text>
+  <circle cx="154.76" cy="256" r="8.5" fill="#116399" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="169.76" y="245" width="64" height="23" fill="#FFFFFF"/>
+  <text x="171.76" y="263" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="start" fill="#116399">0.709</text>
+  <text x="61" y="314" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">45</text>
+  <circle cx="774.01" cy="307" r="8.5" fill="#116399" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="789.01" y="296" width="89" height="23" fill="#FFFFFF"/>
+  <text x="791.01" y="314" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="start" fill="#116399">3.27582</text>
+  <circle cx="162.79" cy="307" r="8.5" fill="#116399" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="177.79" y="296" width="64" height="23" fill="#FFFFFF"/>
+  <text x="179.79" y="314" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="start" fill="#116399">0.721</text>
+  <text x="61" y="365" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">46</text>
+  <circle cx="671.08" cy="358" r="8.5" fill="#116399" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="686.08" y="347" width="89" height="23" fill="#FFFFFF"/>
+  <text x="688.08" y="365" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="start" fill="#116399">3.27348</text>
+  <circle cx="163.3" cy="358" r="8.5" fill="#116399" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="178.3" y="347" width="64" height="23" fill="#FFFFFF"/>
+  <text x="180.3" y="365" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="start" fill="#116399">0.722</text>
+  <text x="61" y="474" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">42</text>
+  <circle cx="970.86" cy="467" r="8.5" fill="#007463" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="858.0" y="456" width="89" height="23" fill="#FFFFFF"/>
+  <text x="945.0" y="474" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="end" fill="#007463">3.28029</text>
+  <circle cx="431.75" cy="467" r="8.5" fill="#007463" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="446.75" y="456" width="64" height="23" fill="#FFFFFF"/>
+  <text x="448.75" y="474" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="start" fill="#007463">1.135</text>
+  <text x="61" y="525" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">43</text>
+  <circle cx="669.53" cy="518" r="8.5" fill="#007463" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="684.53" y="507" width="89" height="23" fill="#FFFFFF"/>
+  <text x="686.53" y="525" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="start" fill="#007463">3.27344</text>
+  <circle cx="373.9" cy="518" r="8.5" fill="#007463" stroke="#FFFFFF" stroke-width="2"/>
+  <rect x="388.9" y="507" width="64" height="23" fill="#FFFFFF"/>
+  <text x="390.9" y="525" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="start" fill="#007463">1.046</text>
+  <line x1="126" x2="528" y1="545" y2="545" stroke="#435B70" stroke-width="1.6"/>
+  <line x1="586" x2="999" y1="545" y2="545" stroke="#435B70" stroke-width="1.6"/>
+  <line x1="556" x2="556" y1="122" y2="385" stroke="#CDDAE3" stroke-width="1.5"/>
+  <line x1="556" x2="556" y1="433" y2="545" stroke="#CDDAE3" stroke-width="1.5"/>
+</svg>

@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="494" viewBox="0 0 1040 494" role="img" aria-labelledby="title description">
+  <title id="title">Twenty votes from four other occurrences</title>
+  <desc id="description">Among five matches for ordered a cup of, only A also matches I. We exclude A. Rows B, C and D each supply five votes for coffee. Row E supplies five for tea.</desc>
+  <rect x="0" y="0" width="1040" height="494" fill="#FFFFFF"/>
+  <!-- Find and remove the occurrence being trained on -->
+  <text x="32" y="44" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#435B70">Row</text>
+  <text x="126" y="44" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#435B70">Before “ordered”</text>
+  <text x="393" y="44" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#435B70">Next token</text>
+  <text x="674" y="44" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#435B70">Votes from this row</text>
+  <line x1="32" x2="1007" y1="63" y2="63" stroke="#CDDAE3" stroke-width="1.5"/>
+  <rect x="32" y="75" width="975" height="45" fill="#F2F6FA" rx="5"/>
+  <text x="54" y="106" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#536B7E">A</text>
+  <text x="126" y="106" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="23" font-weight="700" text-anchor="start" fill="#142B40">I</text>
+  <text x="393" y="106" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="23" font-weight="700" text-anchor="start" fill="#536B7E">coffee</text>
+  <text x="674" y="106" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#536B7E">Excluded from retrieval</text>
+  <text x="54" y="157" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#536B7E">B</text>
+  <text x="126" y="157" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="23" font-weight="700" text-anchor="start" fill="#142B40">She</text>
+  <text x="393" y="157" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="23" font-weight="700" text-anchor="start" fill="#116399">coffee</text>
+  <circle cx="688" cy="149" r="12" fill="#116399"/>
+  <circle cx="729" cy="149" r="12" fill="#116399"/>
+  <circle cx="770" cy="149" r="12" fill="#116399"/>
+  <circle cx="811" cy="149" r="12" fill="#116399"/>
+  <circle cx="852" cy="149" r="12" fill="#116399"/>
+  <text x="905" y="157" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="start" fill="#116399">5</text>
+  <text x="54" y="208" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#536B7E">C</text>
+  <text x="126" y="208" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="23" font-weight="700" text-anchor="start" fill="#142B40">He</text>
+  <text x="393" y="208" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="23" font-weight="700" text-anchor="start" fill="#116399">coffee</text>
+  <circle cx="688" cy="200" r="12" fill="#116399"/>
+  <circle cx="729" cy="200" r="12" fill="#116399"/>
+  <circle cx="770" cy="200" r="12" fill="#116399"/>
+  <circle cx="811" cy="200" r="12" fill="#116399"/>
+  <circle cx="852" cy="200" r="12" fill="#116399"/>
+  <text x="905" y="208" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="start" fill="#116399">5</text>
+  <text x="54" y="259" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#536B7E">D</text>
+  <text x="126" y="259" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="23" font-weight="700" text-anchor="start" fill="#142B40">We</text>
+  <text x="393" y="259" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="23" font-weight="700" text-anchor="start" fill="#116399">coffee</text>
+  <circle cx="688" cy="251" r="12" fill="#116399"/>
+  <circle cx="729" cy="251" r="12" fill="#116399"/>
+  <circle cx="770" cy="251" r="12" fill="#116399"/>
+  <circle cx="811" cy="251" r="12" fill="#116399"/>
+  <circle cx="852" cy="251" r="12" fill="#116399"/>
+  <text x="905" y="259" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="start" fill="#116399">5</text>
+  <text x="54" y="310" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#536B7E">E</text>
+  <text x="126" y="310" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="23" font-weight="700" text-anchor="start" fill="#142B40">They</text>
+  <text x="393" y="310" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="23" font-weight="700" text-anchor="start" fill="#007463">tea</text>
+  <circle cx="688" cy="302" r="12" fill="#007463"/>
+  <circle cx="729" cy="302" r="12" fill="#007463"/>
+  <circle cx="770" cy="302" r="12" fill="#007463"/>
+  <circle cx="811" cy="302" r="12" fill="#007463"/>
+  <circle cx="852" cy="302" r="12" fill="#007463"/>
+  <text x="905" y="310" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="start" fill="#007463">5</text>
+  <line x1="32" x2="1007" y1="339" y2="339" stroke="#CDDAE3" stroke-width="1.5"/>
+  <!-- The weighted vote distribution -->
+  <rect x="33" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="82" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="131" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="180" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="229" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="278" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="327" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="376" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="425" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="474" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="523" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="572" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="621" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="670" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="719" y="371" width="44" height="40" fill="#116399" rx="4"/>
+  <rect x="768" y="371" width="44" height="40" fill="#007463" rx="4"/>
+  <rect x="817" y="371" width="44" height="40" fill="#007463" rx="4"/>
+  <rect x="866" y="371" width="44" height="40" fill="#007463" rx="4"/>
+  <rect x="915" y="371" width="44" height="40" fill="#007463" rx="4"/>
+  <rect x="964" y="371" width="44" height="40" fill="#007463" rx="4"/>
+  <text x="398" y="454" font-family="DejaVu Sans,Arial,sans-serif" font-size="24" font-weight="700" text-anchor="middle" fill="#116399">15 votes for coffee</text>
+  <text x="887" y="454" font-family="DejaVu Sans,Arial,sans-serif" font-size="24" font-weight="700" text-anchor="middle" fill="#007463">5 votes for tea</text>
+</svg>

@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="458" viewBox="0 0 1040 458" role="img" aria-labelledby="title description">
+  <title id="title">Reading the same token table in two directions</title>
+  <desc id="description">Each cell counts an adjacent pair. Coffee and tea both often follow hot, but beans follows coffee far more often. Associations with followers and predecessors produce the two halves of each initial 256-dimensional token embedding.</desc>
+  <rect x="0" y="0" width="1040" height="458" fill="#FFFFFF"/>
+  <rect x="131" y="18" width="428" height="55" fill="#E0F0FA" rx="6"/>
+  <text x="345" y="54" font-family="DejaVu Sans,Arial,sans-serif" font-size="24" font-weight="700" text-anchor="middle" fill="#116399">What follows X?</text>
+  <rect x="579" y="18" width="428" height="55" fill="#DEF3ED" rx="6"/>
+  <text x="793" y="54" font-family="DejaVu Sans,Arial,sans-serif" font-size="24" font-weight="700" text-anchor="middle" fill="#007463">What precedes X?</text>
+  <text x="73" y="116" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="middle" fill="#142B40">X</text>
+  <text x="201" y="116" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="700" text-anchor="middle" fill="#142B40">beans</text>
+  <text x="345" y="116" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="700" text-anchor="middle" fill="#142B40">bags</text>
+  <text x="489" y="116" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="700" text-anchor="middle" fill="#142B40">powder</text>
+  <text x="649" y="116" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="700" text-anchor="middle" fill="#142B40">hot</text>
+  <text x="793" y="116" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="700" text-anchor="middle" fill="#142B40">green</text>
+  <text x="937" y="116" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="700" text-anchor="middle" fill="#142B40">almond</text>
+  <line x1="29" x2="1010" y1="134" y2="134" stroke="#CDDAE3" stroke-width="1.5"/>
+  <!-- Counts on the GPT-2 token stream for the three chosen words -->
+  <text x="24" y="176" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="start" fill="#142B40">coffee</text>
+  <rect x="132" y="143" width="138" height="52" fill="#E0F0FA" rx="4"/>
+  <text x="201" y="176" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="700" text-anchor="middle" fill="#116399">92,678</text>
+  <rect x="276" y="143" width="138" height="52" fill="#F2F6FA" rx="4"/>
+  <text x="345" y="176" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">2,621</text>
+  <rect x="420" y="143" width="138" height="52" fill="#F2F6FA" rx="4"/>
+  <text x="489" y="176" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">5,526</text>
+  <rect x="580" y="143" width="138" height="52" fill="#DEF3ED" rx="4"/>
+  <text x="649" y="176" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="700" text-anchor="middle" fill="#007463">33,582</text>
+  <rect x="724" y="143" width="138" height="52" fill="#F2F6FA" rx="4"/>
+  <text x="793" y="176" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">23,623</text>
+  <rect x="868" y="143" width="138" height="52" fill="#F2F6FA" rx="4"/>
+  <text x="937" y="176" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">75</text>
+  <text x="24" y="234" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="start" fill="#142B40">tea</text>
+  <rect x="132" y="201" width="138" height="52" fill="#F2F6FA" rx="4"/>
+  <text x="201" y="234" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">13</text>
+  <rect x="276" y="201" width="138" height="52" fill="#E0F0FA" rx="4"/>
+  <text x="345" y="234" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="700" text-anchor="middle" fill="#116399">44,214</text>
+  <rect x="420" y="201" width="138" height="52" fill="#F2F6FA" rx="4"/>
+  <text x="489" y="234" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">6,095</text>
+  <rect x="580" y="201" width="138" height="52" fill="#F2F6FA" rx="4"/>
+  <text x="649" y="234" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">32,566</text>
+  <rect x="724" y="201" width="138" height="52" fill="#DEF3ED" rx="4"/>
+  <text x="793" y="234" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="700" text-anchor="middle" fill="#007463">262,661</text>
+  <rect x="868" y="201" width="138" height="52" fill="#F2F6FA" rx="4"/>
+  <text x="937" y="234" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">237</text>
+  <text x="24" y="292" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="start" fill="#142B40">milk</text>
+  <rect x="132" y="259" width="138" height="52" fill="#F2F6FA" rx="4"/>
+  <text x="201" y="292" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">11</text>
+  <rect x="276" y="259" width="138" height="52" fill="#F2F6FA" rx="4"/>
+  <text x="345" y="292" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">940</text>
+  <rect x="420" y="259" width="138" height="52" fill="#E0F0FA" rx="4"/>
+  <text x="489" y="292" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="700" text-anchor="middle" fill="#116399">31,056</text>
+  <rect x="580" y="259" width="138" height="52" fill="#F2F6FA" rx="4"/>
+  <text x="649" y="292" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">15,229</text>
+  <rect x="724" y="259" width="138" height="52" fill="#F2F6FA" rx="4"/>
+  <text x="793" y="292" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="400" text-anchor="middle" fill="#435B70">684</text>
+  <rect x="868" y="259" width="138" height="52" fill="#DEF3ED" rx="4"/>
+  <text x="937" y="292" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="700" text-anchor="middle" fill="#007463">93,643</text>
+  <line x1="345" x2="345.0" y1="320" y2="351.0" stroke="#116399" stroke-width="2.4"/>
+  <path d="M345,359 L350.3,351.0 L339.7,351.0 Z" fill="#116399"/>
+  <line x1="793" x2="793.0" y1="320" y2="351.0" stroke="#007463" stroke-width="2.4"/>
+  <path d="M793,359 L798.3,351.0 L787.7,351.0 Z" fill="#007463"/>
+  <rect x="131" y="371" width="428" height="62" fill="#E0F0FA" rx="6"/>
+  <rect x="579" y="371" width="428" height="62" fill="#DEF3ED" rx="6"/>
+  <text x="24" y="408" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#435B70">Vector</text>
+  <text x="345" y="411" font-family="DejaVu Sans,Arial,sans-serif" font-size="23" font-weight="700" text-anchor="middle" fill="#116399">First 128 dimensions</text>
+  <text x="793" y="411" font-family="DejaVu Sans,Arial,sans-serif" font-size="23" font-weight="700" text-anchor="middle" fill="#007463">Last 128 dimensions</text>
+</svg>

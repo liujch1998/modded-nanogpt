@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="686" viewBox="0 0 1040 686" role="img" aria-labelledby="title description">
+  <title id="title">Two ways to use the retrieved continuations</title>
+  <desc id="description">The selected token embeddings enter the residual stream at the input, before layer 7 and before final normalization. A second path adds sparse shifts to token scores before the softcap.</desc>
+  <rect x="0" y="0" width="1040" height="686" fill="#FFFFFF"/>
+  <!-- Transformer path -->
+  <text x="208" y="42" font-family="DejaVu Sans,Arial,sans-serif" font-size="23" font-weight="700" text-anchor="middle" fill="#142B40">GPT at position t</text>
+  <text x="632" y="42" font-family="DejaVu Sans,Arial,sans-serif" font-size="23" font-weight="700" text-anchor="start" fill="#142B40">Evidence from the prefix</text>
+  <line x1="32" x2="1008" y1="59" y2="59" stroke="#CDDAE3" stroke-width="1.5"/>
+  <rect x="31" y="91" width="355" height="51" fill="#F2F6FA" rx="7"/>
+  <text x="208" y="124" font-family="DejaVu Sans,Arial,sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#142B40">Input embedding</text>
+  <line x1="208" x2="208.0" y1="142" y2="152.0" stroke="#536B7E" stroke-width="2.4"/>
+  <path d="M208,160 L213.3,152.0 L202.7,152.0 Z" fill="#536B7E"/>
+  <rect x="31" y="213" width="355" height="51" fill="#F2F6FA" rx="7"/>
+  <text x="208" y="246" font-family="DejaVu Sans,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="middle" fill="#142B40">Layers 0–6</text>
+  <line x1="208" x2="208.0" y1="264" y2="274.0" stroke="#536B7E" stroke-width="2.4"/>
+  <path d="M208,282 L213.3,274.0 L202.7,274.0 Z" fill="#536B7E"/>
+  <line x1="208" x2="208.0" y1="192" y2="204.0" stroke="#536B7E" stroke-width="2.4"/>
+  <path d="M208,212 L213.3,204.0 L202.7,204.0 Z" fill="#536B7E"/>
+  <rect x="31" y="335" width="355" height="51" fill="#F2F6FA" rx="7"/>
+  <text x="208" y="368" font-family="DejaVu Sans,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="middle" fill="#142B40">Layers 7–10</text>
+  <line x1="208" x2="208.0" y1="386" y2="396.0" stroke="#536B7E" stroke-width="2.4"/>
+  <path d="M208,404 L213.3,396.0 L202.7,396.0 Z" fill="#536B7E"/>
+  <line x1="208" x2="208.0" y1="314" y2="326.0" stroke="#536B7E" stroke-width="2.4"/>
+  <path d="M208,334 L213.3,326.0 L202.7,326.0 Z" fill="#536B7E"/>
+  <rect x="31" y="457" width="355" height="51" fill="#F2F6FA" rx="7"/>
+  <text x="208" y="490" font-family="DejaVu Sans,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="middle" fill="#142B40">Final norm and LM head</text>
+  <line x1="208" x2="208.0" y1="508" y2="518.0" stroke="#536B7E" stroke-width="2.4"/>
+  <path d="M208,526 L213.3,518.0 L202.7,518.0 Z" fill="#536B7E"/>
+  <line x1="208" x2="208.0" y1="436" y2="448.0" stroke="#536B7E" stroke-width="2.4"/>
+  <path d="M208,456 L213.3,448.0 L202.7,448.0 Z" fill="#536B7E"/>
+  <rect x="31" y="584" width="355" height="51" fill="#F2F6FA" rx="7"/>
+  <text x="208" y="617" font-family="DejaVu Sans,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="middle" fill="#142B40">Softcap and softmax</text>
+  <line x1="208" x2="208.0" y1="558" y2="575.0" stroke="#536B7E" stroke-width="2.4"/>
+  <path d="M208,583 L213.3,575.0 L202.7,575.0 Z" fill="#536B7E"/>
+  <line x1="208" x2="208.0" y1="635" y2="644.0" stroke="#536B7E" stroke-width="2.4"/>
+  <path d="M208,652 L213.3,644.0 L202.7,644.0 Z" fill="#536B7E"/>
+  <text x="208" y="676" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle" fill="#142B40">Next-token probabilities</text>
+  <!-- Three state-dependent additions -->
+  <rect x="621" y="98" width="387" height="342" fill="#E0F0FA" rx="10"/>
+  <text x="644" y="139" font-family="DejaVu Sans,Arial,sans-serif" font-size="24" font-weight="700" text-anchor="start" fill="#116399">Residual hints</text>
+  <text x="644" y="181" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#142B40">Average the 20 embeddings.</text>
+  <text x="644" y="214" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#142B40">Use match confidence to</text>
+  <text x="644" y="244" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#142B40">scale and offset the mean.</text>
+  <line x1="645" x2="982" y1="269" y2="269" stroke="#AECDDE" stroke-width="1.5"/>
+  <text x="644" y="305" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#142B40">Each gate reads the current</text>
+  <text x="644" y="335" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#142B40">hidden state. Local match</text>
+  <text x="644" y="365" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#142B40">statistics also enter at</text>
+  <text x="644" y="395" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#142B40">the input.</text>
+  <line x1="574" x2="574" y1="176" y2="420" stroke="#116399" stroke-width="3"/>
+  <line x1="574" x2="621" y1="298" y2="298" stroke="#116399" stroke-width="3"/>
+  <line x1="574" x2="235.0" y1="176" y2="176.0" stroke="#116399" stroke-width="3"/>
+  <path d="M226,176 L235.0,181.9 L235.0,170.1 Z" fill="#116399"/>
+  <text x="255" y="163" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#116399">Gate at input</text>
+  <circle cx="208" cy="176" r="16" fill="#FFFFFF" stroke="#116399" stroke-width="3"/>
+  <line x1="199" x2="217" y1="176" y2="176" stroke="#116399" stroke-width="3"/>
+  <line x1="208" x2="208" y1="167" y2="185" stroke="#116399" stroke-width="3"/>
+  <circle cx="574" cy="176" r="4.5" fill="#116399"/>
+  <line x1="574" x2="235.0" y1="298" y2="298.0" stroke="#116399" stroke-width="3"/>
+  <path d="M226,298 L235.0,303.9 L235.0,292.1 Z" fill="#116399"/>
+  <text x="255" y="285" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#116399">Gate before layer 7</text>
+  <circle cx="208" cy="298" r="16" fill="#FFFFFF" stroke="#116399" stroke-width="3"/>
+  <line x1="199" x2="217" y1="298" y2="298" stroke="#116399" stroke-width="3"/>
+  <line x1="208" x2="208" y1="289" y2="307" stroke="#116399" stroke-width="3"/>
+  <circle cx="574" cy="298" r="4.5" fill="#116399"/>
+  <line x1="574" x2="235.0" y1="420" y2="420.0" stroke="#116399" stroke-width="3"/>
+  <path d="M226,420 L235.0,425.9 L235.0,414.1 Z" fill="#116399"/>
+  <text x="255" y="407" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#116399">Gate before final norm</text>
+  <circle cx="208" cy="420" r="16" fill="#FFFFFF" stroke="#116399" stroke-width="3"/>
+  <line x1="199" x2="217" y1="420" y2="420" stroke="#116399" stroke-width="3"/>
+  <line x1="208" x2="208" y1="411" y2="429" stroke="#116399" stroke-width="3"/>
+  <circle cx="574" cy="420" r="4.5" fill="#116399"/>
+  <!-- Per-token logit shifts -->
+  <rect x="621" y="475" width="387" height="176" fill="#DEF3ED" rx="10"/>
+  <text x="644" y="513" font-family="DejaVu Sans,Arial,sans-serif" font-size="24" font-weight="700" text-anchor="start" fill="#007463">Sparse logit shifts</text>
+  <text x="644" y="552" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#142B40">Combine votes, local repeats,</text>
+  <text x="644" y="584" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#142B40">a wider index sample and</text>
+  <text x="644" y="616" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#142B40">recent uncommon tokens.</text>
+  <line x1="621" x2="235.0" y1="542" y2="542.0" stroke="#007463" stroke-width="3"/>
+  <path d="M226,542 L235.0,547.9 L235.0,536.1 Z" fill="#007463"/>
+  <text x="255" y="529" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#007463">Add to candidate logits</text>
+  <circle cx="208" cy="542" r="16" fill="#FFFFFF" stroke="#007463" stroke-width="3"/>
+  <line x1="199" x2="217" y1="542" y2="542" stroke="#007463" stroke-width="3"/>
+  <line x1="208" x2="208" y1="533" y2="551" stroke="#007463" stroke-width="3"/>
+</svg>
