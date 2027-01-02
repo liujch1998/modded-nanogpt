@@ -64,7 +64,7 @@ class RecipeTests(unittest.TestCase):
         )
 
 
-@unittest.skipUnless(config.L2P50, "requires INFGRAM_RECIPE=l2p50")
+@unittest.skipUnless(config.INFGRAM_RECIPE == "l2p50", "requires INFGRAM_RECIPE=l2p50")
 class LookupTests(unittest.TestCase):
     def test_each_order_skips_the_unique_longer_match(self):
         from track_1_short.infgram import Infgram, NativePool
@@ -312,16 +312,24 @@ class ScoringTests(unittest.TestCase):
 
         def run(v, seq, observed):
             h = torch.full((7, config.SCORE_COLUMNS), -1, dtype=torch.int32)
-            h[2, 156 + 3] = 1
+            h[2, config.HINT_COLUMNS + (0 if config.L2P20 else 3)] = 1
             h[2, config.REFERENCE_BASE] = seq[0]
             for j in range(1, len(seq), 2):
                 h[2, config.REFERENCE_BASE + config.REFERENCE_COUNT * ((j + 1) // 2)] = seq[j] | (
                     (seq[j + 1] if j + 1 < len(seq) else 0) << 16
                 )
             out = torch.zeros(1, 128, 192, device="cuda", dtype=torch.bfloat16)
-            task = torch.tensor([4 + (v << 12) + (1 << 22)], device="cuda", dtype=torch.int32)
+            if config.L2P20:
+                # The L2p20 pair filter finds all matching lags directly.
+                # Explicit tasks are only needed for nonmatching final tokens.
+                task = torch.empty(0, device="cuda", dtype=torch.int32)
+                prior = torch.full((50304,), -8.0, device="cuda")
+            else:
+                task = torch.tensor([4 + (v << 12) + (1 << 22)], device="cuda", dtype=torch.int32)
+                prior = None
             add_gaps(
-                out, ids, torch.tensor(observed, device="cuda", dtype=torch.int32), 6, h.cuda(), inverse, task
+                out, ids, torch.tensor(observed, device="cuda", dtype=torch.int32), 6, h.cuda(), inverse, task,
+                prior=prior,
             )
             return out[0, 17, 160].item()
 
@@ -348,7 +356,7 @@ class ScoringTests(unittest.TestCase):
         weights = tuple(net.parameters())
         shapes = [p.numel() for p in weights]
         buf = torch.empty(sum(shapes), device="cuda")
-        x = torch.randn(80, 16, 192, device="cuda").bfloat16()
+        x = torch.randn(80, 16, weights[0].size(1), device="cuda").bfloat16()
         logp = torch.randn(80, 17, device="cuda").log_softmax(1)[:, :16].contiguous()
         y = torch.randint(0, 17, (80,), device="cuda")
         hit = torch.arange(16, device="cuda") == y[:, None]

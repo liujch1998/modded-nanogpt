@@ -555,7 +555,9 @@ class Track2KernelTests(unittest.TestCase):
     def test_sampled_and_full_prior(self):
         if torch.cuda.get_device_capability()[0] < 9:
             self.skipTest("The fused cross-entropy kernel requires Hopper or later")
-        from track_1_short.perf.kernels.cross_entropy import CE_KERNEL_BLOCK_SIZE, compile_ce_kernel
+        from track_1_short.perf.kernels.cross_entropy import (
+            CE_KERNEL_BLOCK_SIZE, SOFTCAP_A, SOFTCAP_B, SOFTCAP_C, compile_ce_kernel,
+        )
         from track_1_short.sampled_softmax import ALL_CANDIDATE_COUNTS
 
         # Use exactly representable shifts to compare the fused addition
@@ -582,7 +584,7 @@ class Track2KernelTests(unittest.TestCase):
             loss = torch.empty(n, device="cuda")
             grad = torch.empty_like(raw, dtype=torch.float8_e5m2)
             kernel((n, 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1),
-                   (raw, y, mtp, prefix, weight, loss, grad, n, 3, 23., 5., 7.5, 1., *extra),
+                   (raw, y, mtp, prefix, weight, loss, grad, n, 3, SOFTCAP_A, SOFTCAP_B, SOFTCAP_C, 1., *extra),
                    shared_mem=width * 2)
             return loss, grad.float()
 

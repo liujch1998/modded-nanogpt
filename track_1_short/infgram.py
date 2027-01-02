@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from track_1_short.config import HINT_COLUMNS, HINTS_100B, L2P50, SCORE_COLUMNS, TRACK2, TRACK2_EAGER
+from track_1_short.config import HINT_COLUMNS, HINTS_100B, L2P20, L2P50, LOOKUP_COLUMNS, TRACK2, TRACK2_EAGER
 from track_1_short.infgram_pool import NativePool
 
 
@@ -26,6 +26,8 @@ def _load_library():
             flags.append("-DINFGRAM_TRACK2")
         if L2P50:
             flags.append("-DINFGRAM_L2P50")
+        if L2P20:
+            flags.append("-DINFGRAM_L2P20")
         subprocess.run([os.getenv("CXX", "g++"), "-std=c++17", "-O3", "-march=native", "-fopenmp", "-shared",
                         "-fPIC", *flags, str(source), str(source.with_name("canonical_mask.cpp")), "-o", str(lib)], check=True)
         library = ctypes.CDLL(str(lib))
@@ -87,7 +89,7 @@ class Infgram:
         self.columns = support
         if self.match_info:
             self.columns = HINT_COLUMNS if support == 20 else support + 8
-        self.eval_columns = SCORE_COLUMNS if self.match_info and support == 20 else self.columns
+        self.eval_columns = LOOKUP_COLUMNS if self.match_info and support == 20 else self.columns
         self._calibration_buffers = []
         self._directory = None
         self._links = None
@@ -223,6 +225,11 @@ class Infgram:
             if present < 0:
                 raise OSError(-present, os.strerror(-present), arr.filename)
             pages = (arr.nbytes + page_size - 1) // page_size
+            if L2P20 and present != pages:
+                self.populate(arr, parallel=True)
+                present = self.library.resident_pages(arr.ctypes.data, arr.nbytes)
+                if present < 0:
+                    raise OSError(-present, os.strerror(-present), arr.filename)
             if present != pages:
                 raise MemoryError(f"{arr.filename}: {present}/{pages} pages resident after infgram preload")
         return sum(arr.nbytes for arr in files)

@@ -33,7 +33,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from track_1_short.config import HINTS_100B, L2P50
+from track_1_short.config import HINTS_100B, L2P20, L2P50
 from track_1_short.perf.kernels.transpose import transpose_copy
 from track_1_short.perf.sampled_softmax_overlap import CandidateStaging, StagedCandidates
 from track_1_short.schedule import TrainingSchedule
@@ -53,9 +53,13 @@ if HINTS_100B:
     CANDIDATES_BY_STAGE.update({2: (14336, 24576), 3: (24576,)})
 if L2P50:
     CANDIDATES_BY_STAGE = {0: (12288,), 1: (12288,), 2: (12288, 8192), 3: (8192,)}
+if L2P20:
+    CANDIDATES_BY_STAGE = {0: (16384,), 1: (16384,), 2: (16384, 10240), 3: (10240,)}
 ALL_CANDIDATE_COUNTS = tuple(sorted({p for counts in CANDIDATES_BY_STAGE.values() for p in counts}))
 def candidate_groups(p: int) -> int:
     """Number of independent sets packed into p staged rows."""
+    if L2P20:
+        return 4 if p == 16384 else 1
     return 3 if L2P50 and p == 12288 else 1
 
 

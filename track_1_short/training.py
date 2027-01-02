@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 import torch
 
-from track_1_short.config import BLOCK_SIZE, HINTS_100B, L2P50, TRACK2, USE_HINTS, VIRTUAL_SEQ_CAP
+from track_1_short.config import BLOCK_SIZE, HINTS_100B, L2P20, L2P50, TRACK2, USE_HINTS, VIRTUAL_SEQ_CAP
 from track_1_short.model.gpt import ForwardScheduleConfig
 from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
 from track_1_short.optim.anvil import RAIL_ENGAGE_STEP, RAIL_FAST_BETA, RAIL_FAST_WEIGHT, AnvilAndAdam, AnvilBank
@@ -140,6 +140,21 @@ class TrainingManager():
                 if cfg["optim"] == "adam" and label != "value_embeds":
                     cfg["adam_betas"] = tuple(b ** 0.44 for b in cfg["adam_betas"])
 
+        if L2P20:
+            # Lower the L2p50 update sizes for the wider, longer run.
+            # Value embeddings retain their separate update cadence.
+            factors = {
+                "lm_head": 1.233, "embed": 1.233, "hints.bias": 1.4,
+                "qk_bank": 0.82, "vo_bank": 0.85, "mlp_bank": 1.0,
+            }
+            for label, cfg in self.param_table.items():
+                factor = factors.get(label, 1 if label.startswith("hints.") else 0.75)
+                cfg["lr_mul"] *= 0.594 * factor
+                if cfg["optim"] == "anvil":
+                    cfg["wd_mul"] *= 1.168
+                elif label != "value_embeds":
+                    cfg["adam_betas"] = tuple(beta ** 0.83 for beta in cfg["adam_betas"])
+
         self.scatter_order = [
             "qk_bank", "vo_bank", "mlp_bank",
             "value_embeds",  # the row-sparse gradient exchanges of both tables (optim/anvil.py SparseUpdate)
@@ -193,7 +208,10 @@ class TrainingManager():
         self.reset()
 
     def apply_final_ws_ext(self):
-        self.ws_long = self.schedule.ws_post_yarn_ext
+        if L2P20:
+            self.ws_short, self.ws_long = 5, 16
+        else:
+            self.ws_long = self.schedule.ws_post_yarn_ext
 
     def get_forward_args(self, sampled_loss: SampledLoss | None = None):
         return ForwardScheduleConfig(
@@ -236,7 +254,7 @@ class TrainingManager():
         rail_beta = get_rail_beta(step, self.schedule.total_steps)
         # Before the engage step ANVIL reads the fast rail alone, on the scheduled beta.
         if step >= RAIL_ENGAGE_STEP:
-            self.optimizer.set_rails(fast_beta=RAIL_FAST_BETA, fast_weight=RAIL_FAST_WEIGHT)
+            self.optimizer.set_rails(fast_beta=RAIL_FAST_BETA, fast_weight=0.482 if L2P20 else RAIL_FAST_WEIGHT)
         else:
             self.optimizer.set_rails(fast_beta=rail_beta, fast_weight=1.0)
         do_adam = self.is_adam_step(step)

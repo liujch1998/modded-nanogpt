@@ -33,7 +33,7 @@ def _strides(weights):
 def _blend_forward(xs, weights, delta):
     y = torch.empty_like(xs[0])
     count, width = y.numel(), y.size(-1)
-    assert y.ndim == 3 and y.size(0) == 1 and width in (256, 512)
+    assert y.ndim == 3 and y.size(0) == 1 and width in (256, 512, 768)
     assert all(x.shape == y.shape and x.is_contiguous() and x.dtype == torch.bfloat16 for x in xs)
     strides = _strides(weights)
     assert all(w is None or (w.dtype == y.dtype and (w.ndim == 0 or w.shape == (*y.shape[:-1], 1))) for w in weights)

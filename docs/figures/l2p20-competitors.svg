@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="538" viewBox="0 0 1080 538" role="img" aria-labelledby="l2p20-competitors-title l2p20-competitors-desc">
+<title id="l2p20-competitors-title">Which words shape the correction?</title>
+<desc id="l2p20-competitors-desc">At fit time build a shortlist of 2,048 words and select the top 48 by base probability before using the target. Statistics of the top 48 and learned features of the top 16 describe the same input to every candidate. Separately, sample 16 representatives for the training loss. At validation the network scores all 8,192 shortlisted words using the same two context summaries.</desc>
+<rect x="0" y="0" width="1080" height="538" rx="0" fill="#FFFFFF" stroke="none" stroke-width="1"/>
+<text x="32" y="45" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="30" font-weight="700" text-anchor="start">Which words shape the correction?</text>
+<rect x="32" y="203" width="228" height="102" rx="8" fill="#F2F6FA" stroke="none" stroke-width="1"/>
+<text x="146.0" y="249.0" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="22" font-weight="700" text-anchor="middle">2,048 words</text>
+<text x="146.0" y="277.0" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="middle">Fitting shortlist</text>
+<rect x="350" y="82" width="308" height="90" rx="8" fill="#E0F0FA" stroke="none" stroke-width="1"/>
+<text x="504.0" y="122.0" fill="#116399" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle">Top 48 by base score</text>
+<text x="504.0" y="150.0" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="middle">32 summary statistics</text>
+<rect x="350" y="192" width="308" height="90" rx="8" fill="#E0F0FA" stroke="none" stroke-width="1"/>
+<text x="504.0" y="232.0" fill="#116399" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle">Top 16 by base score</text>
+<text x="504.0" y="260.0" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="middle">Learned context vector</text>
+<rect x="350" y="346" width="308" height="90" rx="8" fill="#DEF3ED" stroke="none" stroke-width="1"/>
+<text x="504.0" y="386.0" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle">16 representatives</text>
+<text x="504.0" y="414.0" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="middle">One per group of 128</text>
+<rect x="768" y="200" width="280" height="108" rx="8" fill="#F2F6FA" stroke="none" stroke-width="1"/>
+<text x="908.0" y="249.0" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="23" font-weight="700" text-anchor="middle">Shared MLP</text>
+<text x="908.0" y="277.0" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="middle">One logit shift per word</text>
+<line x1="260" y1="254" x2="301" y2="254" stroke="#435B70" stroke-width="2"/>
+<line x1="301" y1="127" x2="301" y2="254" stroke="#116399" stroke-width="2"/>
+<line x1="301" y1="254" x2="301" y2="391" stroke="#007463" stroke-width="2"/>
+<line x1="301" y1="127" x2="350" y2="127" stroke="#116399" stroke-width="2"/>
+<path d="M343 122 L350 127 L343 132" fill="none" stroke="#116399" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<line x1="301" y1="237" x2="350" y2="237" stroke="#116399" stroke-width="2"/>
+<path d="M343 232 L350 237 L343 242" fill="none" stroke="#116399" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<line x1="301" y1="391" x2="350" y2="391" stroke="#007463" stroke-width="2"/>
+<path d="M343 386 L350 391 L343 396" fill="none" stroke="#007463" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<line x1="658" y1="127" x2="712" y2="127" stroke="#116399" stroke-width="2"/>
+<line x1="658" y1="237" x2="712" y2="237" stroke="#116399" stroke-width="2"/>
+<line x1="712" y1="127" x2="712" y2="237" stroke="#116399" stroke-width="2"/>
+<line x1="712" y1="237" x2="768" y2="237" stroke="#116399" stroke-width="2"/>
+<path d="M761 232 L768 237 L761 242" fill="none" stroke="#116399" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M658 391 H712 V275" fill="none" stroke="#007463" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<line x1="712" y1="275" x2="768" y2="275" stroke="#007463" stroke-width="2"/>
+<path d="M761 270 L768 275 L761 280" fill="none" stroke="#007463" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="905" y="133" fill="#116399" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle">Same for every</text>
+<text x="905" y="159" fill="#116399" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle">candidate</text>
+<text x="908" y="384" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="700" text-anchor="middle">These 16 represent</text>
+<text x="908" y="410" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="700" text-anchor="middle">their groups in the loss</text>
+<text x="32" y="369" fill="#A64B0C" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="start">Training target</text>
+<text x="32" y="396" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="start">Keep it if present</text>
+<line x1="209" y1="391" x2="294" y2="391" stroke="#A64B0C" stroke-width="2"/>
+<path d="M287 386 L294 391 L287 396" fill="none" stroke="#A64B0C" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="301" cy="391" r="4" fill="#007463" stroke="none" stroke-width="1"/>
+<line x1="32" y1="463" x2="1048" y2="463" stroke="#CDDAE3" stroke-width="1.5"/>
+<text x="32" y="504" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start">At validation</text>
+<text x="200" y="504" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">Keep the top-48 and top-16 summaries. Score all 8,192 shortlisted words.</text>
+</svg>

@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from track_1_short.config import HINT_COLUMNS, HINTS_100B, L2P50, MODEL_DIM, TRACK2, TRACK2_EAGER, USE_HINTS
+from track_1_short.config import HINT_COLUMNS, HINTS_100B, L2P20, L2P50, MODEL_DIM, TRACK2, TRACK2_EAGER, USE_HINTS
 from track_1_short.model.infgram_hints import InfgramHints
 from track_1_short.perf.kernels.eval_ce import eval_ce
 from track_1_short.perf.kernels.residual_blend import blend
@@ -122,7 +122,7 @@ NUM_MLP_SLOTS = len(MLP_LAYERS) if TRACK2 else 12
 MLP_HIDDEN_DIM = (768 if TRACK2 else 1024) if HINTS_100B else (1792 if USE_HINTS else 2816)
 
 if L2P50:
-    MLP_HIDDEN_DIM = 1536
+    MLP_HIDDEN_DIM = 3072 if L2P20 else 1536
 
 # Static FP8 scales of the attention projection's input (e4m3, saturates entries beyond |8|) and of
 # its incoming gradient, both from record #360.

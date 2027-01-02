@@ -3,13 +3,13 @@ from itertools import accumulate, pairwise
 
 import torch
 
-from track_1_short.config import HINTS_100B, L2P50, SCHEDULE_GROWTH_STAGE, SCHEDULE_GROWTH_STEPS, TRACK2, USE_HINTS, TrainingStage
+from track_1_short.config import HINTS_100B, L2P20, L2P50, SCHEDULE_GROWTH_STAGE, SCHEDULE_GROWTH_STEPS, TRACK2, USE_HINTS, TrainingStage
 
 # The lr cooldown decays linearly to this absolute multiplier (record #360's code; its README says 0.20).
 LR_FLOOR = 0.8 if TRACK2 else (1.0 if HINTS_100B else 0.30)
 
 if L2P50:
-    LR_FLOOR = 0.244
+    LR_FLOOR = 0.087 if L2P20 else 0.244
 
 
 class TrainingSchedule:
@@ -53,6 +53,8 @@ class TrainingSchedule:
             stage, t = self.lookup(step)
             w = [a + (b - a) * t for a, b in zip(stage.mtp_weights_start, stage.mtp_weights_end)]
             self.mtp_weights.append(torch.tensor(w, device=device))
+            if L2P20:
+                self.mtp_weights[-1][1:].mul_(0.838)
             self.prefix_weights.append(torch.tensor([self.prefix_weight(step)], device=device))
 
     def lookup(self, step: int) -> tuple[TrainingStage, float]:
@@ -76,13 +78,15 @@ class TrainingSchedule:
         if step >= cd_start:
             t = min(1.0, (step - cd_start) / (self.scheduled_iterations - cd_start))
             lr = lr * (1 - t) + LR_FLOOR * t
+        if L2P20:
+            lr *= min(1.0, (step + 1) / 26)
         return lr
 
 
 def get_rail_beta(step: int, total_steps: int, beta_warmup_steps=110 if USE_HINTS else 240,
-                  beta_cooldown_steps=60 if L2P50 else (23 if USE_HINTS else 50),
-                  beta_min=0.77 if L2P50 else (0.58 if TRACK2 else 0.85),
-                  beta_max=0.914 if L2P50 else 0.93):
+                  beta_cooldown_steps=67 if L2P20 else (60 if L2P50 else (23 if USE_HINTS else 50)),
+                  beta_min=0.808 if L2P20 else (0.77 if L2P50 else (0.58 if TRACK2 else 0.85)),
+                  beta_max=0.922 if L2P20 else (0.914 if L2P50 else 0.93)):
     """ANVIL's fast-rail beta, also its Nesterov lookahead: linear warmup from beta_min to beta_max,
     flat for the bulk of the run, linear cooldown back over the last beta_cooldown_steps."""
     beta_cd_start = total_steps - beta_cooldown_steps

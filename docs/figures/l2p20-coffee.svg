@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="505" viewBox="0 0 1080 505" role="img" aria-labelledby="l2p20-coffee-title l2p20-coffee-desc">
+<title id="l2p20-coffee-title">Can this be the same occurrence?</title>
+<desc id="l2p20-coffee-desc">The input after counter is and ordered a large cup of. The indexed passage reads and ordered a cup of coffee. When aligned on counter, large differs from cup. When aligned on the prediction, and differs from counter. Both disagreements are visible before the target.</desc>
+<rect x="0" y="0" width="1080" height="505" rx="0" fill="#FFFFFF" stroke="none" stroke-width="1"/>
+<text x="32" y="43" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="30" font-weight="700" text-anchor="start">Can this be the same occurrence?</text>
+<circle cx="49" cy="84" r="16" fill="#142B40" stroke="none" stroke-width="1"/>
+<text x="49" y="91" fill="#FFFFFF" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle">1</text>
+<text x="79" y="91" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="23" font-weight="700" text-anchor="start">Line up the two occurrences of “counter”</text>
+<text x="139" y="139" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="700" text-anchor="end">Input</text>
+<rect x="157" y="111" width="104" height="43" rx="5" fill="#E0F0FA" stroke="none" stroke-width="1.3"/>
+<text x="209" y="139" fill="#116399" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle">counter</text>
+<rect x="269" y="111" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="321" y="139" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">and</text>
+<rect x="381" y="111" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="433" y="139" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">ordered</text>
+<rect x="493" y="111" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="545" y="139" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">a</text>
+<rect x="605" y="111" width="104" height="43" rx="5" fill="#FFF0E0" stroke="#DD7323" stroke-width="1.3"/>
+<text x="657" y="139" fill="#A64B0C" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle">large</text>
+<rect x="717" y="111" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="769" y="139" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">cup</text>
+<rect x="829" y="111" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="881" y="139" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">of</text>
+<rect x="941" y="111" width="104" height="43" rx="5" fill="#DEF3ED" stroke="#007463" stroke-width="1.3"/>
+<text x="993" y="139" fill="#007463" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle">?</text>
+<text x="139" y="191" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="700" text-anchor="end">Index</text>
+<rect x="157" y="163" width="104" height="43" rx="5" fill="#E0F0FA" stroke="none" stroke-width="1.3"/>
+<text x="209" y="191" fill="#116399" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle">counter</text>
+<rect x="269" y="163" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="321" y="191" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">and</text>
+<rect x="381" y="163" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="433" y="191" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">ordered</text>
+<rect x="493" y="163" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="545" y="191" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">a</text>
+<rect x="605" y="163" width="104" height="43" rx="5" fill="#FFF0E0" stroke="#DD7323" stroke-width="1.3"/>
+<text x="657" y="191" fill="#A64B0C" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle">cup</text>
+<rect x="717" y="163" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="769" y="191" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">of</text>
+<rect x="829" y="163" width="104" height="43" rx="5" fill="#DEF3ED" stroke="#007463" stroke-width="1.3"/>
+<text x="881" y="191" fill="#007463" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle">coffee</text>
+<text x="157" y="237" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="start">The first three tokens agree. The fourth is “large” in one passage and “cup” in the other.</text>
+<line x1="32" y1="258" x2="1048" y2="258" stroke="#CDDAE3" stroke-width="1.5"/>
+<circle cx="49" cy="292" r="16" fill="#142B40" stroke="none" stroke-width="1"/>
+<text x="49" y="299" fill="#FFFFFF" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle">2</text>
+<text x="79" y="299" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="23" font-weight="700" text-anchor="start">Now put “coffee” at the unknown position</text>
+<text x="139" y="349" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="700" text-anchor="end">Input</text>
+<rect x="157" y="321" width="104" height="43" rx="5" fill="#E0F0FA" stroke="none" stroke-width="1.3"/>
+<text x="209" y="349" fill="#116399" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle">counter</text>
+<rect x="269" y="321" width="104" height="43" rx="5" fill="#FFF0E0" stroke="#DD7323" stroke-width="1.3"/>
+<text x="321" y="349" fill="#A64B0C" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle">and</text>
+<rect x="381" y="321" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="433" y="349" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">ordered</text>
+<rect x="493" y="321" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="545" y="349" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">a</text>
+<rect x="605" y="321" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="657" y="349" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">large</text>
+<rect x="717" y="321" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="769" y="349" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">cup</text>
+<rect x="829" y="321" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="881" y="349" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">of</text>
+<rect x="941" y="321" width="104" height="43" rx="5" fill="#DEF3ED" stroke="#007463" stroke-width="1.3"/>
+<text x="993" y="349" fill="#007463" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle">?</text>
+<text x="139" y="401" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="700" text-anchor="end">Index</text>
+<rect x="269" y="373" width="104" height="43" rx="5" fill="#FFF0E0" stroke="#DD7323" stroke-width="1.3"/>
+<text x="321" y="401" fill="#A64B0C" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle">counter</text>
+<rect x="381" y="373" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="433" y="401" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">and</text>
+<rect x="493" y="373" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="545" y="401" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">ordered</text>
+<rect x="605" y="373" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="657" y="401" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">a</text>
+<rect x="717" y="373" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="769" y="401" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">cup</text>
+<rect x="829" y="373" width="104" height="43" rx="5" fill="#F2F6FA" stroke="none" stroke-width="1.3"/>
+<text x="881" y="401" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="400" text-anchor="middle">of</text>
+<rect x="941" y="373" width="104" height="43" rx="5" fill="#DEF3ED" stroke="#007463" stroke-width="1.3"/>
+<text x="993" y="401" fill="#007463" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle">coffee</text>
+<text x="157" y="449" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="start">The indexed “counter” would have to be the input’s “and”. That rules out a self-match.</text>
+<text x="157" y="478" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="700" text-anchor="start">We can use the match on “cup of” without reading the next input token.</text>
+</svg>

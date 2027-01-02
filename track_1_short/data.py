@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from track_1_short.config import HINTS_100B, TRACK2, USE_HINTS, VIRTUAL_SEQ_CAP
+from track_1_short.config import CALIBRATION_SHARDS, HINTS_100B, L2P20, TRACK2, USE_HINTS, VIRTUAL_SEQ_CAP
 from track_1_short.infgram import Infgram
 from track_1_short.perf.infgram_prefetch import InfgramTransfers, PendingIDs
 from track_1_short.model.layers import next_multiple_of_n
@@ -230,6 +230,11 @@ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_l
     assert num_tokens % world_size == 0, "Batch size must be divisible by world size"
 
     files = [Path(file) for file in sorted(glob.glob(filename_pattern))]
+    if L2P20 and training and shard_offset:
+        # Long schedules can reach the calibration shards. Keep them out of
+        # transformer training, including the loader's asynchronous read-ahead.
+        held_out = {f"fineweb_train_{n:06d}.bin" for n in CALIBRATION_SHARDS}
+        files = [p for p in files if p.name not in held_out]
     if not files:
         raise FileNotFoundError(f"No files found for pattern: {filename_pattern}")
 

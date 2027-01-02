@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="394" viewBox="0 0 1080 394" role="img" aria-labelledby="l2p20-offsets-title l2p20-offsets-desc">
+<title id="l2p20-offsets-title">What crosses the CPU–GPU link?</title>
+<desc id="l2p20-offsets-desc">A fully expanded lookup takes 52,224 bytes per validation position. Sending 32 addresses and their headers instead takes 3,328 bytes including other features. At the same scale, the two complete row layouts occupy 510 and 32.5 GiB respectively across the validation set.</desc>
+<rect x="0" y="0" width="1080" height="394" rx="0" fill="#FFFFFF" stroke="none" stroke-width="1"/>
+<text x="32" y="45" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="30" font-weight="700" text-anchor="start">What crosses the CPU–GPU link?</text>
+<text x="32" y="79" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">Bytes per validation position  ·  Both bars use the same scale</text>
+<text x="247" y="146" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="end">With full passages</text>
+<rect x="264" y="119" width="632" height="40" rx="4" fill="#F2F6FA" stroke="none" stroke-width="1"/>
+<rect x="264" y="119" width="632.0" height="40" rx="3" fill="#1F77B4" stroke="none" stroke-width="1"/>
+<text x="1046" y="146" fill="#116399" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="end">52,224 B</text>
+<text x="580.0" y="145" fill="#FFFFFF" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="700" text-anchor="middle">32 passages × 768 extra tokens, plus metadata</text>
+<text x="247" y="228" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="end">With addresses</text>
+<rect x="264" y="201" width="632" height="40" rx="4" fill="#F2F6FA" stroke="none" stroke-width="1"/>
+<rect x="264" y="201" width="40.27450980392157" height="40" rx="3" fill="#007463" stroke="none" stroke-width="1"/>
+<text x="1046" y="228" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="end">3,328 B</text>
+<text x="320.27450980392155" y="228" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start">6.4% of the expanded size</text>
+<line x1="32" y1="270" x2="1047" y2="270" stroke="#CDDAE3" stroke-width="1.5"/>
+<text x="197.0" y="315" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="400" text-anchor="middle">Hints and suffix lengths</text>
+<text x="197.0" y="357" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="middle">640 bytes</text>
+<text x="532.0" y="315" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="400" text-anchor="middle">32 headers and offsets</text>
+<text x="532.0" y="357" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="middle">384 bytes</text>
+<text x="874.0" y="315" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="400" text-anchor="middle">64 words and features</text>
+<text x="874.0" y="357" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="middle">2,304 bytes</text>
+<text x="364" y="357" fill="#536B7E" font-family="DejaVu Sans,Arial,sans-serif" font-size="28" font-weight="400" text-anchor="middle">+</text>
+<text x="696" y="357" fill="#536B7E" font-family="DejaVu Sans,Arial,sans-serif" font-size="28" font-weight="400" text-anchor="middle">+</text>
+</svg>

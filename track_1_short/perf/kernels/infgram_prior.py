@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from track_1_short.config import L2P50
+from track_1_short.config import L2P20, L2P50
 from track_1_short.sampled_softmax import ALL_CANDIDATE_COUNTS, candidate_groups
 
 # Train with an additive log-ratio for the last token and the last two.
@@ -373,6 +373,8 @@ class IndexPrior(nn.Module):
         v = vocab_size
         self.unigram = nn.Buffer(torch.zeros(1 + len(ALL_CANDIDATE_COUNTS), v, device=device), persistent=False)
         self.pairs = nn.Buffer(torch.zeros(DISTANCES, v, v, dtype=torch.int8, device=device), persistent=False)
+        if L2P20:
+            self.associations = nn.Buffer(torch.zeros(v, v, dtype=torch.int8, device=device), persistent=False)
         self.keys = nn.Buffer(torch.full((contexts,), -1, dtype=torch.int64, device=device), persistent=False)
         self.triples = nn.Buffer(torch.zeros(contexts, v, dtype=torch.int8, device=device), persistent=False)
 

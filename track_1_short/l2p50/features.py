@@ -286,6 +286,8 @@ def _selection(
     K: tl.constexpr,
     B: tl.constexpr,
     V: tl.constexpr,
+    PEERS,
+    W: tl.constexpr,
 ):
     row = tl.program_id(0)
     pos = row * K + tl.arange(0, K)
@@ -329,16 +331,23 @@ def _selection(
     logits = tl.reshape(v, (K // B, B))
     peak = tl.max(logits, 0)
     cond = peak + tl.log(tl.sum(tl.exp(logits - peak[None, :]), 0))
-    src = row * K + j
-    out = row * B + tl.arange(0, B)
-    tl.store(OUT_ID + out, tl.load(IDS + src))
-    tl.store(OUT_LP + out, tl.load(LOGP + src))
-    tl.store(MASS + out, cond)
-    for i in tl.static_range(4):
-        tl.store(SAUX + i * N * B + out, tl.load(AUX + i * N * K + src))
-    for i in tl.static_range(2):
-        tl.store(SCACHE + i * N * B + out, tl.load(CACHE + i * N * K + src))
-    tl.store(SCACHE + 2 * N * B + row, tl.load(CACHE + 2 * N * K + row))
+    # Only the sampled words contribute to the objective. Competitors
+    # were ranked before sampling. They share the feature computation.
+    tl.store(MASS + row * B + tl.arange(0, B), cond)
+    for start in tl.static_range(0, W, B):
+        if start == 0:
+            src = row * K + j
+        else:
+            peer = row * (W - B) + start - B + tl.arange(0, B)
+            src = row * K + tl.load(PEERS + peer).to(tl.int32)
+        out = row * W + start + tl.arange(0, B)
+        tl.store(OUT_ID + out, tl.load(IDS + src))
+        tl.store(OUT_LP + out, tl.load(LOGP + src))
+        for i in tl.static_range(4):
+            tl.store(SAUX + i * N * W + out, tl.load(AUX + i * N * K + src))
+        for i in tl.static_range(2):
+            tl.store(SCACHE + i * N * W + out, tl.load(CACHE + i * N * K + src))
+    tl.store(SCACHE + 2 * N * W + row, tl.load(CACHE + 2 * N * K + row))
 
 
 def features(
@@ -359,6 +368,7 @@ def features(
     target=None,
     sub=None,
     rng=None,
+    peers=None,
 ):
     """Build the [row, bucket, feature] input to the frozen or trainable MLP."""
     n, k = winners.shape
@@ -371,7 +381,12 @@ def features(
             winners, hints, groups, aux, mapping, mapping.size(1), n, k, stride, offset, count, source, 256
         )
     tables = (*prior.pairs.unbind(), prior.triples, *prior.extra.flatten(0, 1).unbind())
-    x = shifted.new_empty((n, k if target is None else sub, 192), dtype=torch.bfloat16)
+    width = k if target is None else sub
+    if peers is not None:
+        assert target is not None and peers.is_contiguous()
+        width += peers.size(1)
+        assert width % sub == 0 and triton.next_power_of_2(width) == width
+    x = shifted.new_empty((n, width, 192), dtype=torch.bfloat16)
     cache = winners.new_zeros(2 * n * k + n)
     _recency[(n,)](words, start, winners, cache, mapping, mapping.size(1), n, k, 1024, num_warps=4)
     if target is None:
@@ -399,12 +414,12 @@ def features(
         return x, winners, logp
     assert 1 <= sub <= k and k % sub == 0
     random = torch.empty_like(logp).exponential_(generator=rng)
-    cut = winners.new_empty((n, sub))
-    p = logp.new_empty((n, sub))
-    mass = torch.empty_like(p)
+    cut = winners.new_empty((n, width))
+    p = logp.new_empty((n, width))
+    mass = logp.new_empty((n, sub))
     summary = logp.new_empty((n, 9))
-    cache2 = winners.new_empty(2 * n * sub + n)
-    aux2 = aux.new_empty((4, n, sub))
+    cache2 = winners.new_empty(2 * n * width + n)
+    aux2 = aux.new_empty((4, n, width))
     _selection[(n,)](
         pre,
         winners,
@@ -426,6 +441,8 @@ def features(
         k,
         sub,
         vocab,
+        peers,
+        width,
         num_warps=min(16, max(4, k // 512)),
     )
     _features[(n,)](
@@ -445,7 +462,7 @@ def features(
         summary,
         x,
         n,
-        sub,
+        width,
         stride,
         num_warps=1,
     )

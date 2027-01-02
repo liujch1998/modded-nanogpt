@@ -11,8 +11,9 @@ a prefix-token CE at `prefix_weight` (a no-op at weight 0 or where prefix_target
 Kernel numerics: the sigmoid cache is fp16 because bf16 rounds 1 - sigma to 0, and the
 log-sum-exp uses the fixed maximum A instead of an online row max (see the kernel comment).
 
-Softcap z = A * sigmoid((logit + B) / C) with (A, B, C) = (23, 5, 7.5): the same constants are
-spelled in model/gpt.py's eval loss; they must move together.
+Softcap z = A * sigmoid((logit + B) / C) with (A, B, C) = (23, 5, 7.5) by default.
+L2p20 uses (28.0, 5.0, 8.5) for training. The Track 2 evaluation kernel applies its own
+calibration when the full index prior is available.
 
 Provenance: fused CE kernel from the master track; e4m3 logits, fp16 sigma, fixed-max LSE, cached
 fp8 lm_head from record #360 (ANVIL2).
@@ -24,12 +25,12 @@ import triton
 import triton.language as tl
 
 from track_1_short.perf.kernels.infgram_bias import shift_grad, shift_logits
-from track_1_short.config import TRACK2
+from track_1_short.config import L2P20, TRACK2
 from track_1_short.perf.kernels.infgram_prior import BIGRAM_SCALE, TRIGRAM_SCALE
 
 from track_1_short.perf.kernels.transpose import transpose_copy
 
-SOFTCAP_A, SOFTCAP_B, SOFTCAP_C = 23.0, 5.0, 7.5
+SOFTCAP_A, SOFTCAP_B, SOFTCAP_C = (28.0, 5.0, 8.5) if L2P20 else (23.0, 5.0, 7.5)
 
 CE_KERNEL_BLOCK_SIZE = 256
 CE_KERNEL_VOCAB_SIZE = 50304
@@ -152,7 +153,7 @@ __global__ void ce_fwd_bwd_kernel(
 
   float inv_C = 1 / C;
   float B_div_C = B * inv_C;
-  // FIXED-MAX lse. z = A*sigmoid((l+B)/C) with A=23 is bounded to (0, A], so exp(z - A) is in (exp(-A), 1] and the block sum in [VOCAB*exp(-A),
+  // FIXED-MAX lse. z = A*sigmoid((l+B)/C) is bounded to (0, A], so exp(z - A) is in (exp(-A), 1] and the block sum in [VOCAB*exp(-A),
   // VOCAB] -- 5e-6 .. 5e4 at VOCAB=50304, nowhere near fp32's range. The online block max exists only to bound that exponent, so the constant A
   // stands in for it, the exp-sum rides the SAME smem pass, and the __syncthreads below is the only one before smem is read cross-thread.
 

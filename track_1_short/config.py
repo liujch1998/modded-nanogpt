@@ -18,9 +18,10 @@ from dataclasses import dataclass
 # The hint preset uses a smaller transformer and a constant batch, following
 # https://github.com/KellerJordan/modded-nanogpt/pull/367.
 INFGRAM_RECIPE = os.getenv("INFGRAM_RECIPE", "mean")
-if INFGRAM_RECIPE not in ("mean", "hints", "hints100b", "track2", "l2p50"):
-    raise ValueError("INFGRAM_RECIPE must be 'mean', 'hints', 'hints100b', 'track2' or 'l2p50'")
-L2P50 = INFGRAM_RECIPE == "l2p50"
+if INFGRAM_RECIPE not in ("mean", "hints", "hints100b", "track2", "l2p50", "l2p20"):
+    raise ValueError("INFGRAM_RECIPE must be 'mean', 'hints', 'hints100b', 'track2', 'l2p50' or 'l2p20'")
+L2P20 = INFGRAM_RECIPE == "l2p20"
+L2P50 = L2P20 or INFGRAM_RECIPE == "l2p50"
 TRACK2 = L2P50 or INFGRAM_RECIPE == "track2"
 # Direct CUDA graph capture avoids Inductor startup for one-off Track 2 runs.
 TRACK2_EAGER = TRACK2 and os.getenv("TRACK2_EAGER", "0") == "1"
@@ -29,8 +30,8 @@ USE_HINTS = HINTS_100B or INFGRAM_RECIPE == "hints"
 MODEL_DIM = 256 if HINTS_100B else (512 if USE_HINTS else 768)
 DEFAULT_SCHEDULED_ITERATIONS = 46 if HINTS_100B else (580 if USE_HINTS else 1122)
 if L2P50:
-    MODEL_DIM = 512
-    DEFAULT_SCHEDULED_ITERATIONS = 232
+    MODEL_DIM = 768 if L2P20 else 512
+    DEFAULT_SCHEDULED_ITERATIONS = 1570 if L2P20 else 232
 elif TRACK2:
     DEFAULT_SCHEDULED_ITERATIONS = 52
 
@@ -40,11 +41,20 @@ NEIGHBORS = 96 if TRACK2 else 128
 RECENT_SIZE = 32 if TRACK2 else 64
 RECENT_BASE = 28 + NEIGHBORS
 HINT_COLUMNS = RECENT_BASE + RECENT_SIZE
-# The final scorer also reads histograms, contextual votes and reference continuations.
-REFERENCE_COUNT = 128
-REFERENCE_HORIZON = 16
-REFERENCE_BASE = HINT_COLUMNS + 4 * 52 + (128 + 88 + 48) * 2
-SCORE_COLUMNS = REFERENCE_BASE + (1 + REFERENCE_HORIZON // 2) * REFERENCE_COUNT if L2P50 else HINT_COLUMNS
+# The L2p50 scorer reads histograms and contextual votes. The
+# L2p20 scorer stores one length per order before its continuations
+# and stores the sparse prefix votes after them.
+REFERENCE_COUNT = 32 if L2P20 else 128
+REFERENCE_HORIZON = 768 if L2P20 else 16
+REFERENCE_BASE = HINT_COLUMNS + (4 if L2P20 else 4 * 52 + (128 + 88 + 48) * 2)
+PREFIX_BASE = REFERENCE_BASE + (1 + REFERENCE_HORIZON // 2) * REFERENCE_COUNT
+PREFIX_WORDS = 64 if L2P20 else 0
+CALIBRATION_SHARDS = (20, 22, 24, 26)
+SCORE_COLUMNS = PREFIX_BASE + 9 * PREFIX_WORDS if L2P50 else HINT_COLUMNS
+# Each L2p20 lookup transfers metadata and a 64-bit index offset per
+# passage. Replace the offsets by packed words on the GPU during scoring.
+STORED_PREFIX_BASE = REFERENCE_BASE + 3 * REFERENCE_COUNT if L2P20 else PREFIX_BASE
+LOOKUP_COLUMNS = STORED_PREFIX_BASE + 9 * PREFIX_WORDS if L2P50 else HINT_COLUMNS
 
 
 def training_seeds(value: str | None, track2: bool) -> tuple[int | None, ...]:
@@ -67,11 +77,11 @@ class Hyperparameters:
     val_files: str = os.path.join(data_path, "data/fineweb10B/fineweb_val_*.bin") # input .bin to eval validation loss on
     val_tokens: int = 10485760 # how many tokens of validation data? it's important to keep this fixed for consistent comparisons
     # batch sizes
-    val_batch_size: int = 4 * 64 * 1024 * 8
+    val_batch_size: int = (1 if L2P20 else 4) * 64 * 1024 * 8
     # schedule: the base step count of the main stages (SCHEDULE_GROWTH_STEPS are added on top), then
     # the extension stage. The override is for step-count sweeps (record #360's KX_STEPS).
     num_scheduled_iterations: int = int(os.environ.get("NUM_SCHEDULED_ITERATIONS", DEFAULT_SCHEDULED_ITERATIONS))
-    num_extension_iterations: int = 4 if HINTS_100B else (10 if USE_HINTS else 20)
+    num_extension_iterations: int = 14 if L2P20 else (4 if HINTS_100B else (10 if USE_HINTS else 20))
     # evaluation and logging
     run_id: str = f"{uuid.uuid4()}"
     # Every how many steps to evaluate val loss; 0 = only at the end (record #360: each intermediate
@@ -112,7 +122,7 @@ BLOCK_SIZE = 128
 VIRTUAL_SEQ_CAP = 2560
 TAPER_BATCH_UNITS = 20
 # The lr decays linearly to its floor over the last LR_COOLDOWN_FRAC of the main stages (record #360).
-LR_COOLDOWN_FRAC = 0.48 if L2P50 else (0.5 if USE_HINTS else 0.80)
+LR_COOLDOWN_FRAC = 0.593 if L2P20 else (0.48 if L2P50 else (0.5 if USE_HINTS else 0.80))
 # embed unties from lm_head at the start of this stage, the extension stage (record #360).
 SPLIT_EMBED_STAGE = 4
 # The final validation extends the long attention window to this many blocks (record #360).
@@ -134,9 +144,13 @@ TRAINING_STAGES = [
     TrainingStage(train_max_seq_len=3072, batch_size=8 * 2048 * 8, window_sizes=(6, 13), lr_mul=1.0,  # lr_mul is not used (lr sits at the floor)
                   mtp_weights_start=[1.0], mtp_weights_end=[1.0], prefix_weights=(0.0,)),
 ]
+if L2P20:
+    for stage, fraction in zip(TRAINING_STAGES[:-1], (0.262, 0.277, 0.38, 0.081)):
+        stage.duration = fraction
+
 if USE_HINTS:
     for stage in TRAINING_STAGES:
-        stage.batch_size = (12 if L2P50 else 6 if TRACK2 else 8) * 2048 * 8
+        stage.batch_size = (16 if L2P20 else 12 if L2P50 else 6 if TRACK2 else 8) * 2048 * 8
         stage.lr_mul = 1.0
         if HINTS_100B:
             stage.prefix_weights = (0.0,)

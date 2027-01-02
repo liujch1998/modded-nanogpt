@@ -145,6 +145,12 @@ public:
 
 #ifdef INFGRAM_L2P50
 #include "l2p50/contexts.h"
+#ifdef INFGRAM_L2P20
+#include "l2p20/reference.h"
+using ScoringVotes = ReferenceVotes;
+#else
+using ScoringVotes = ContextVotes;
+#endif
 #endif
 
 struct Index {
@@ -174,7 +180,7 @@ struct Index {
         if (!match_info) return support;
         int extra = neighbor_columns() + RecentTokens::capacity;
 #ifdef INFGRAM_L2P50
-        if (validation) extra += ContextVotes::columns;
+        if (validation) extra += ScoringVotes::columns;
 #endif
         return support + 8 + (support == 20 ? extra : 0);
     }
@@ -719,8 +725,8 @@ struct Index {
             if (!match_info) return true;
 #ifdef INFGRAM_TRACK2
 #ifdef INFGRAM_L2P50
-            if (validation && !ContextVotes::collect(*this, s, matches, skip, length,
-                                                      out + columns(support) - ContextVotes::columns))
+            if (validation && !ScoringVotes::collect(*this, s, matches, skip, length,
+                                                      out + columns(support) - ScoringVotes::columns))
                 return false;
 #endif
             if (raw_votes) return neighbors<RawVotes>(s, matches, skip, length, out, out + 28);

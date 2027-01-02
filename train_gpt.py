@@ -28,6 +28,7 @@ import torch
 from track_1_short.config import (
     HINTS_100B,
     INFGRAM_RECIPE,
+    L2P20,
     L2P50,
     LR_COOLDOWN_FRAC,
     MODEL_DIM,
@@ -229,6 +230,8 @@ def run(infgram, infgram_pool, cleanup):
             if TRACK2:
                 mode = "direct lookup" if TRACK2_EAGER and not cache_dir else "packed links"
                 target = "Track L2p50 target 2.50" if L2P50 else "Track 2 target 2.92"
+                if L2P20:
+                    target = "Track L2p20 target 2.20"
                 print0(f"{target}, {mode}, eager capture={TRACK2_EAGER}, "
                        f"validation targets={args.val_tokens}", console=True)
             print0("Preloading infgram and preparing shared index tables", console=True)
@@ -356,8 +359,19 @@ def run(infgram, infgram_pool, cleanup):
         print0("Compiling model, warming up kernels and capturing CUDA graphs (~7 minutes on first execution)", console=True)
     # Warmup the training kernels, then re-initialize the state so we aren't cheating. The n-gram
     # table (16 GB per rank) is not copied: it starts at zero, so ngram_table.reset() restores it.
-    initial_state = dict(model=copy.deepcopy(model.state_dict()),
-                         optimizer=training_manager.get_state())  # save the initial state
+    if L2P20:
+        # Keep the reset snapshot off device. It is read only after warmup
+        # and between independent trials.
+        initial_state = dict(model={k: v.detach().cpu() for k, v in model.state_dict().items()},
+                             optimizer=training_manager.get_state())
+        for state in initial_state["optimizer"]["param_states"].values():
+            for key, value in state.items():
+                if isinstance(value, torch.Tensor):
+                    state[key] = value.cpu()
+        torch.cuda.empty_cache()
+    else:
+        initial_state = dict(model=copy.deepcopy(model.state_dict()),
+                             optimizer=training_manager.get_state())
 
     # Each stage start and each sampled-softmax count change begins a new compiled graph.
     transition_steps = sorted(set(training_manager.get_transition_steps()) | set(sampled_softmax.count_change_steps()))
@@ -402,7 +416,7 @@ def run(infgram, infgram_pool, cleanup):
                 cfg = training_manager.get_forward_args()
                 if L2P50:
                     scorer.warmup(uncompiled_model, cfg, batch)
-                    cfg.scorer = scorer.Scorer(frozen=scorer.mlp(env.device).bfloat16().eval())
+                    cfg.scorer = scorer.Scorer(frozen=scorer.correction_model(env.device).bfloat16().eval())
                     hints = scorer.placeholders(batch.infgram_ids[pos])
                 else:
                     hints = batch.infgram_ids[pos]
@@ -464,9 +478,14 @@ def run(infgram, infgram_pool, cleanup):
     #        Training and validation       #
     ########################################
     if link_builder is not None:
+        if L2P20:
+            torch.cuda.empty_cache()
         started = time.perf_counter()
         load_priors = uncompiled_model.prior.load_priors if TRACK2 else None
         elapsed = link_builder.publish(load_priors=load_priors)
+        if L2P20:
+            from track_1_short.l2p20.associations import build_associations
+            build_associations(infgram.tokens, uncompiled_model.prior.associations, env.rank, env.world_size)
         if HINTS_100B:
             # Building the shared table can put pressure on the file cache.
             # Recheck both index mappings after the table is in place.
@@ -496,7 +515,11 @@ def run(infgram, infgram_pool, cleanup):
                 # Give validation more workers when training is caught up.
                 # On the short preset validation exceeds the training set.
                 workers = infgram.threads
-                if TRACK2:
+                if L2P20:
+                    # Bound the CPU time spent on the deeper validation
+                    # search while the next training batch is in the queue.
+                    queue = NativePool(infgram, reserved=max(1, workers // 2), spare=max(1, workers - 2))
+                elif TRACK2:
                     # For end-only evaluation both splits pass through the
                     # transfer stream, which can count the secondary votes.
                     queue = NativePool(infgram, reserved=workers // (4 if L2P50 else 2), spare=workers,
@@ -518,11 +541,30 @@ def run(infgram, infgram_pool, cleanup):
                                      validation_depth=min(2, val_steps) if L2P50 else (val_steps if HINTS_100B else 1))
         cleanup.callback(transfers.close)
 
-    if len(TRAINING_SEEDS) > 1:
-        # The evaluation tables can grow once during publication.
-        addresses = baked_addresses(uncompiled_model, training_manager.optimizer, step_graphs)
     if L2P50:
         calibrator = scorer.Calibrator(env.device)
+    shards = None
+    if L2P20 and transfers is not None and not args.val_loss_every and env.world_size == 8:
+        # Keep each of the eight compressed inference tables on its owner.
+        # Row selection and data exchange start only after training.
+        from track_1_short.l2p20.priors import PriorShards
+
+        shards = PriorShards(uncompiled_model.prior, env.rank, env.world_size)
+        shards.warmup()
+        torch.cuda.empty_cache()
+
+    if L2P20:
+        # Only the read-only, query-independent token stream is mapped
+        # here. The search for each prefix starts on the training clock.
+        from track_1_short.config import REFERENCE_HORIZON
+        from track_1_short.l2p20.corpus import SharedCorpus
+
+        uncompiled_model.prior.corpus = SharedCorpus(infgram.tokens, env.device, REFERENCE_HORIZON)
+
+    if len(TRAINING_SEEDS) > 1:
+        # Publication and sharding have finished. The two evaluation-only
+        # placeholders must be back at these addresses before every reset.
+        addresses = baked_addresses(uncompiled_model, training_manager.optimizer, step_graphs)
     for trial, seed in enumerate(TRAINING_SEEDS):
         if len(TRAINING_SEEDS) > 1:
             print0(f"Independent initialization {trial + 1}/{len(TRAINING_SEEDS)}, seed={seed}", console=True)
@@ -560,11 +602,13 @@ def run(infgram, infgram_pool, cleanup):
         gc.collect()
         if trial == 0:
             gc.freeze()
+        if L2P20:
+            torch.cuda.empty_cache()
         if TRACK2:
             # The graph captures use smaller batches. Prime the CUDA allocator
             # for the measured peak of the full-size validation forward (MLP,
             # attention and the vocabulary projection). No data is read here.
-            workspace = torch.empty((4, EVAL_CE_SLAB_ROWS, model.vocab_size), device=env.device, dtype=torch.uint8)
+            workspace = torch.empty((1 if L2P20 else 4, EVAL_CE_SLAB_ROWS, model.vocab_size), device=env.device, dtype=torch.uint8)
             del workspace
         gc.disable()
 
@@ -576,6 +620,9 @@ def run(infgram, infgram_pool, cleanup):
         # Keep uneven reset times across ranks out of the timed comparison.
         # No batch has been read by the new loaders at this point.
         if infgram is not None:
+            if L2P20 and trial == 0 and env.master_process:
+                # The pinned queues can displace the file-backed index.
+                infgram.verify_resident()
             dist.barrier()
         # start the clock
         torch.cuda.synchronize()
@@ -635,12 +682,22 @@ def run(infgram, infgram_pool, cleanup):
                     # validation reads every token (perf/value_embed_pull.py).
                     value_embed_pull.gather_replica()
                 uncompiled_model.complete_yarn_tables()
+                if L2P20 and last_step:
+                    for yarn in uncompiled_model.yarns:
+                        yarn.attn_scale *= 1.025
                 eval_cfg = training_manager.get_forward_args()
                 if L2P50 and last_step:
                     model.eval()
+                    if shards is not None:
+                        # Only the training shards are needed for fitting.
+                        # Validation retrieval can finish in parallel.
+                        shards.gather(uncompiled_model.prior, [b.inputs for b in calibration.result()])
                     scorer.fit_scorer(calibrator, uncompiled_model, eval_cfg, args.train_files,
                                       env.world_size, infgram, batch_staging, calibration)
                     calibration = None
+                    if shards is not None:
+                        shards.release(uncompiled_model.prior)
+                        shards.gather(uncompiled_model.prior, [b.inputs for b in val_future.result()])
                 # On the clock (record #360): the table has no replica, so reading the val batches and pulling
                 # their n-gram rows is part of the run's cost. The cache holds one batch, so the untimed loop
                 # below lands each batch's rows again (same routes, no new exchange) right before its forward.
@@ -677,10 +734,19 @@ def run(infgram, infgram_pool, cleanup):
                         if ngram_table is not None:
                             ngram_table.land(pull)
                             slots = ngram_table.slots(pull, slots)
-                        val_loss += eval_model(batch.inputs, batch.targets, batch.cum_seqlens, slots,
-                                               eval_cfg, infgram_ids=batch.infgram_ids).mean()
+                        if L2P20 and eval_cfg.scorer is not None:
+                            val_loss += scorer.score_batch(eval_model, batch, slots, eval_cfg).mean()
+                        else:
+                            val_loss += eval_model(batch.inputs, batch.targets, batch.cum_seqlens, slots,
+                                                   eval_cfg, infgram_ids=batch.infgram_ids).mean()
                 val_loss /= val_steps
+                # Release the last batch too. An L2p20 batch may own
+                # substantially more GPU memory than the whole model.
                 del val_batches, val_pulls
+                if L2P20:
+                    del batch
+                if shards is not None:
+                    shards.release(uncompiled_model.prior)
                 dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
                 digits = 7 if infgram is not None else 4
                 print0(f"step:{step}/{training_schedule.total_steps} val_loss:{val_loss:.{digits}f} train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms/max(step, 1):.2f}ms", console=True)

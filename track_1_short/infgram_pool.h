@@ -26,7 +26,9 @@ struct Request {
             int length = bounds[i + 1] - bounds[i];
             // Split long validation documents by query position so that
             // workers can return to training promptly between jobs.
-#ifdef INFGRAM_TRACK2
+#if defined(INFGRAM_L2P20)
+            const int limit = validation ? 32 : 512;
+#elif defined(INFGRAM_TRACK2)
             const int limit = validation ? 768 : 512;
 #else
             const int limit = validation ? 1024 : length;

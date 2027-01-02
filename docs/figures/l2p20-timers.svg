@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="560" viewBox="0 0 1080 560" role="img" aria-labelledby="l2p20-timers-title l2p20-timers-desc">
+<title id="l2p20-timers-title">Training got faster. The wait for a loss grew.</title>
+<desc id="l2p20-timers-desc">Median seconds from the start of training. Blue marks the training timer. The second marker includes validation. The first recipe took 83.693 seconds to train and 120.229 seconds through validation. The final recipe took 48.951 and 133.157 seconds. Both trials of ref4 missed the target.</desc>
+<rect x="0" y="0" width="1080" height="560" rx="0" fill="#FFFFFF" stroke="none" stroke-width="1"/>
+<text x="32" y="46" fill="#142B40" font-family="DejaVu Sans,Arial,sans-serif" font-size="30" font-weight="700" text-anchor="start">Training got faster. The wait for a loss grew.</text>
+<text x="32" y="81" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="400" text-anchor="start">Median seconds from the start of training</text>
+<circle cx="569" cy="75" r="7" fill="#1F77B4" stroke="none" stroke-width="1"/>
+<text x="586" y="81" fill="#116399" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="start">Training</text>
+<rect x="710" y="68" width="14" height="14" rx="1" fill="#007463" stroke="none" stroke-width="1"/>
+<text x="734" y="81" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="start">Through validation</text>
+<rect x="22" y="424" width="1030" height="65" rx="8" fill="#F2F6FA" stroke="none" stroke-width="1"/>
+<line x1="183.0" y1="116" x2="183.0" y2="491" stroke="#CDDAE3" stroke-width="1"/>
+<text x="183.0" y="521" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="middle">0</text>
+<line x1="312.0" y1="116" x2="312.0" y2="491" stroke="#CDDAE3" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="312.0" y="521" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="middle">25</text>
+<line x1="441.0" y1="116" x2="441.0" y2="491" stroke="#CDDAE3" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="441.0" y="521" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="middle">50</text>
+<line x1="570.0" y1="116" x2="570.0" y2="491" stroke="#CDDAE3" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="570.0" y="521" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="middle">75</text>
+<line x1="699.0" y1="116" x2="699.0" y2="491" stroke="#CDDAE3" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="699.0" y="521" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="middle">100</text>
+<line x1="828.0" y1="116" x2="828.0" y2="491" stroke="#CDDAE3" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="828.0" y="521" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="middle">125</text>
+<line x1="957.0" y1="116" x2="957.0" y2="491" stroke="#CDDAE3" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="957.0" y="521" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="18" font-weight="400" text-anchor="middle">150</text>
+<text x="35" y="164" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="start">ref1</text>
+<text x="165" y="164" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="end">2/2</text>
+<line x1="183" y1="157" x2="614.8533" y2="157" stroke="#B3D7EC" stroke-width="10"/>
+<line x1="614.8533" y1="157" x2="803.3829300000001" y2="157" stroke="#B9E0D9" stroke-width="10"/>
+<circle cx="614.8533" cy="157" r="8" fill="#1F77B4" stroke="#FFFFFF" stroke-width="1.5"/>
+<rect x="795.383" y="149" width="16" height="16" rx="2" fill="#007463" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="614.8533" y="140" fill="#116399" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle">83.693</text>
+<text x="803.3829300000001" y="140" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle">120.229</text>
+<text x="35" y="239" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="start">ref2</text>
+<text x="165" y="239" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="end">2/2</text>
+<line x1="183" y1="232" x2="578.48046" y2="232" stroke="#B3D7EC" stroke-width="10"/>
+<line x1="578.48046" y1="232" x2="904.533378" y2="232" stroke="#B9E0D9" stroke-width="10"/>
+<circle cx="578.48046" cy="232" r="8" fill="#1F77B4" stroke="#FFFFFF" stroke-width="1.5"/>
+<rect x="896.533" y="224" width="16" height="16" rx="2" fill="#007463" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="578.48046" y="215" fill="#116399" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle">76.644</text>
+<text x="904.533378" y="215" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle">139.832</text>
+<text x="35" y="314" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="start">ref3b</text>
+<text x="165" y="314" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="end">2/2</text>
+<line x1="183" y1="307" x2="523.3923" y2="307" stroke="#B3D7EC" stroke-width="10"/>
+<line x1="523.3923" y1="307" x2="865.26552" y2="307" stroke="#B9E0D9" stroke-width="10"/>
+<circle cx="523.3923" cy="307" r="8" fill="#1F77B4" stroke="#FFFFFF" stroke-width="1.5"/>
+<rect x="857.266" y="299" width="16" height="16" rx="2" fill="#007463" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="523.3923" y="290" fill="#116399" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle">65.968</text>
+<text x="865.26552" y="290" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle">132.222</text>
+<text x="35" y="389" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="start">ref4</text>
+<text x="165" y="389" fill="#A64B0C" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="end">0/2</text>
+<line x1="183" y1="382" x2="458.43306" y2="382" stroke="#B3D7EC" stroke-width="10"/>
+<line x1="458.43306" y1="382" x2="859.115316" y2="382" stroke="#B9E0D9" stroke-width="10"/>
+<circle cx="458.43306" cy="382" r="8" fill="#1F77B4" stroke="#FFFFFF" stroke-width="1.5"/>
+<rect x="851.115" y="374" width="16" height="16" rx="2" fill="#007463" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="458.43306" y="365" fill="#116399" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle">53.379</text>
+<text x="859.115316" y="365" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle">131.030</text>
+<text x="35" y="464" fill="#142B40" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="start">ref5</text>
+<text x="165" y="464" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="end">3/3</text>
+<line x1="183" y1="457" x2="435.58716000000004" y2="457" stroke="#B3D7EC" stroke-width="10"/>
+<line x1="435.58716000000004" y1="457" x2="870.089604" y2="457" stroke="#B9E0D9" stroke-width="10"/>
+<circle cx="435.58716000000004" cy="457" r="8" fill="#1F77B4" stroke="#FFFFFF" stroke-width="1.5"/>
+<rect x="862.09" y="449" width="16" height="16" rx="2" fill="#007463" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="435.58716000000004" y="440" fill="#116399" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle">48.951</text>
+<text x="870.089604" y="440" fill="#007463" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="middle">133.157</text>
+<text x="35" y="119" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="16" font-weight="700" text-anchor="start">Recipe</text>
+<text x="165" y="119" fill="#435B70" font-family="DejaVu Sans,Arial,sans-serif" font-size="16" font-weight="700" text-anchor="end">Pass</text>
+</svg>
