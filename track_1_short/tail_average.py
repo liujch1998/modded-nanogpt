@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 import torch
 import torch.distributed as dist
 
-from track_1_short.config import HINTS_100B, USE_HINTS
+from track_1_short.config import HINTS_100B, L2P50, USE_HINTS
 from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
 from track_1_short.perf.kernels.lerp import lerp_upcast_
 
@@ -36,6 +36,11 @@ TAIL_AVG_PERIOD = 4
 TAIL_AVG_RATE = 4.0 / 53.0 * (1194 / 540) if USE_HINTS else 4.0 / 53.0
 if HINTS_100B:
     TAIL_AVG_RATE *= 3  # The short window contains only four averaging ticks.
+
+if L2P50:
+    TAIL_EMA_WINDOW = 28
+    TAIL_AVG_WINDOW = 4 * TAIL_EMA_WINDOW // 5
+    TAIL_AVG_RATE = 10.064 / TAIL_EMA_WINDOW
 
 VALUE_EMBED_AVG_WINDOW = TAIL_AVG_WINDOW
 # For short runs, the last 250 steps can include period-2 updates. Choose the

@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 import torch
 
-from track_1_short.config import BLOCK_SIZE, HINTS_100B, TRACK2, USE_HINTS, VIRTUAL_SEQ_CAP
+from track_1_short.config import BLOCK_SIZE, HINTS_100B, L2P50, TRACK2, USE_HINTS, VIRTUAL_SEQ_CAP
 from track_1_short.model.gpt import ForwardScheduleConfig
 from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
 from track_1_short.optim.anvil import RAIL_ENGAGE_STEP, RAIL_FAST_BETA, RAIL_FAST_WEIGHT, AnvilAndAdam, AnvilBank
@@ -122,6 +122,23 @@ class TrainingManager():
                     # Shorten the moment windows. The value embeddings
                     # already have their own four-step update schedule.
                     cfg["adam_betas"] = tuple(b * b for b in cfg["adam_betas"])
+
+        if L2P50:
+            # Adjust the short Track 2 optimizer for a wider model and
+            # hundreds of updates. The value embeddings keep their cadence.
+            for label, cfg in self.param_table.items():
+                if label in ("lm_head", "embed"):
+                    factor = 0.93
+                elif label.startswith("hints."):
+                    factor = 0.45 if label == "hints.bias" else 0.87
+                elif cfg["optim"] == "anvil":
+                    factor = 1.04
+                    cfg["wd_mul"] *= 1.04
+                else:
+                    factor = 1.75
+                cfg["lr_mul"] *= 0.7 * factor
+                if cfg["optim"] == "adam" and label != "value_embeds":
+                    cfg["adam_betas"] = tuple(b ** 0.44 for b in cfg["adam_betas"])
 
         self.scatter_order = [
             "qk_bank", "vo_bank", "mlp_bank",

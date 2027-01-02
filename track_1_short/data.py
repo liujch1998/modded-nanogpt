@@ -222,7 +222,7 @@ def split_attention_segments(cum_lengths: Tensor, cap: int) -> Tensor:
 def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_len: int, staging: PinnedBatchStaging | None,
                                align_to_bos: bool = True, infgram: Infgram | None = None, training: bool = True,
                                infgram_pool: ThreadPoolExecutor | None = None, transfers: InfgramTransfers | None = None,
-                               warmup_hints: bool = False):
+                               warmup_hints: bool = False, shard_offset: int = 0):
     # align_to_bos: each sequence begins with Beginning of Sequence token, sequences truncated to max_seq_len
     # staging: the pinned slots every batch's H2D copies go through (perf/pinned_batches.py)
     rank = dist.get_rank()
@@ -233,6 +233,8 @@ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_l
     if not files:
         raise FileNotFoundError(f"No files found for pattern: {filename_pattern}")
 
+    if shard_offset:
+        files = files[shard_offset:] + files[:shard_offset]
     file_iter = iter(files)  # Use itertools.cycle(files) for multi-epoch training
     tokens = _load_data_shard(next(file_iter))
     if align_to_bos:

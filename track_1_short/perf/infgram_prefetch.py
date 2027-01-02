@@ -13,6 +13,7 @@ from typing import Protocol
 
 import torch
 
+from track_1_short.config import HINT_COLUMNS, L2P50
 from track_1_short.infgram import PendingLookup
 from track_1_short.infgram_pool import NativePool, Request
 
@@ -65,6 +66,9 @@ class InfgramTransfers:
                  validation_depth: int = 1):
         self.validation_depth = validation_depth
         self.stream = torch.cuda.Stream(device=device)
+        # Long reference batches can take tens of milliseconds to upload.
+        # Let the much smaller training batches get ahead of them.
+        self.training_stream = torch.cuda.Stream(device=device, priority=-1) if L2P50 else self.stream
         self.votes = None
         if isinstance(workers, NativePool) and workers.raw_votes:
             from track_1_short.perf.kernels.infgram_votes import VoteCounter
@@ -91,11 +95,19 @@ class InfgramTransfers:
 
     def _copy(self, pending: PendingLookup | Request) -> _Uploaded:
         host = pending.result()
-        with torch.cuda.stream(self.stream):
-            ids = host.to(self.stream.device, non_blocking=True)
+        long_batch = L2P50 and host.ndim == 2 and host.shape[1] > HINT_COLUMNS
+        stream = self.stream if long_batch else self.training_stream
+        with torch.cuda.stream(stream):
+            if long_batch:
+                ids = torch.empty_like(host, device=stream.device)
+                # The copy engine can switch between streams at chunk boundaries.
+                for i in range(0, len(host), 2048):
+                    ids[i:i+2048].copy_(host[i:i+2048], non_blocking=True)
+            else:
+                ids = host.to(stream.device, non_blocking=True)
             if self.votes is not None:
                 ids = self.votes(ids)
-            return _Uploaded(ids, self.stream.record_event())
+            return _Uploaded(ids, stream.record_event())
 
     def submit(self, pending: PendingLookup | Request) -> _Queued:
         return _Queued(self.copier.submit(self._copy, pending))

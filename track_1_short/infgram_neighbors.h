@@ -6,8 +6,13 @@ class Neighbors {
 public:
 #ifdef INFGRAM_TRACK2
     static constexpr int keep = 96;
+#ifdef INFGRAM_L2P50
+    static constexpr int scan = 112;
+    static constexpr int train_scan = 16;
+#else
     static constexpr int scan = 160;
     static constexpr int train_scan = 128;
+#endif
 #else
     static constexpr int keep = 128;
 #ifdef INFGRAM_100B
@@ -19,7 +24,10 @@ public:
 
     // A generation occupies one range of slots. With fewer than 256
     // suffixes per query, the smaller Track 2 table improves cache locality.
-#ifdef INFGRAM_TRACK2
+#ifdef INFGRAM_L2P50
+    using Entry = uint32_t;
+    static constexpr unsigned stride = 128;
+#elif defined(INFGRAM_TRACK2)
     using Entry = uint16_t;
     static constexpr unsigned stride = 256;
 #else
@@ -73,7 +81,7 @@ public:
         if (n > keep) {
             // Rank by match length + log2(votes), breaking ties by first
             // occurrence. Find the cut with a histogram instead of sorting.
-            int scores[(Link::cap + 11) * 8] = {};
+            int scores[(Link::cap + 14) * 8] = {};
             for (int i = 0; i < n; ++i) {
                 int score = rank[i] = words[i].score();
                 ++scores[score];

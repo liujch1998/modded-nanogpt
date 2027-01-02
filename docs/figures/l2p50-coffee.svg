@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="468" viewBox="0 0 1040 468" role="img" aria-labelledby="title description">
+  <title id="title">Two ways to complete a large cup of</title>
+  <desc id="description">The last six tokens match two passages. The one matching counter as well is excluded. The other supplies warm. Matching at the earlier a and skipping large aligns cup of with an indexed passage that continues with coffee.</desc>
+  <rect x="0" y="0" width="1040" height="468" fill="#FFFFFF"/>
+  <text x="32" y="43" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#435B70">Input</text>
+  <text x="152" y="43" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="24" font-weight="700" text-anchor="start" fill="#142B40">I sat at the counter and ordered a large cup of</text>
+  <line x1="32" y1="69" x2="1008" y2="69" stroke="#CDDAE3" stroke-width="1.5"/>
+  <text x="32" y="109" font-family="DejaVu Sans,Arial,sans-serif" font-size="23" font-weight="700" text-anchor="start" fill="#142B40">1   Match the ending</text>
+  <text x="1007" y="109" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="400" text-anchor="end" fill="#435B70">Two occurrences, one eligible</text>
+  <rect x="32" y="131" width="141" height="46" fill="#FFF0E0" rx="5"/>
+  <text x="102.5" y="161" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="middle" fill="#A64B0C">counter</text>
+  <rect x="32" y="189" width="141" height="46" fill="#F2F6FA" rx="5"/>
+  <text x="102.5" y="219" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="500" text-anchor="middle" fill="#435B70">trees</text>
+  <rect x="181" y="131" width="416" height="46" fill="#E0F0FA" rx="5"/>
+  <text x="389" y="161" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="500" text-anchor="middle" fill="#116399">and ordered a large cup of</text>
+  <line x1="606" y1="154" x2="632" y2="154" stroke="#435B70" stroke-width="2.4"/>
+  <path d="M641,154 l-10,-6 v12 Z" fill="#435B70"/>
+  <rect x="181" y="189" width="416" height="46" fill="#E0F0FA" rx="5"/>
+  <text x="389" y="219" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="500" text-anchor="middle" fill="#116399">and ordered a large cup of</text>
+  <line x1="606" y1="212" x2="632" y2="212" stroke="#435B70" stroke-width="2.4"/>
+  <path d="M641,212 l-10,-6 v12 Z" fill="#435B70"/>
+  <rect x="650" y="131" width="126" height="46" fill="#F2F6FA" rx="5"/>
+  <text x="713" y="161" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="500" text-anchor="middle" fill="#536B7E">coffee</text>
+  <rect x="650" y="189" width="126" height="46" fill="#DEF3ED" rx="5"/>
+  <text x="713" y="219" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="middle" fill="#007463">warm</text>
+  <text x="799" y="161" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#A64B0C">Excluded</text>
+  <text x="799" y="219" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#007463">20 of 20 votes</text>
+  <line x1="32" y1="263" x2="1008" y2="263" stroke="#CDDAE3" stroke-width="1.5"/>
+  <text x="32" y="303" font-family="DejaVu Sans,Arial,sans-serif" font-size="23" font-weight="700" text-anchor="start" fill="#142B40">2   Reuse an earlier match</text>
+  <text x="1007" y="303" font-family="DejaVu Sans,Arial,sans-serif" font-size="20" font-weight="400" text-anchor="end" fill="#435B70">The input has one extra token</text>
+  <text x="32" y="355" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#435B70">Input</text>
+  <rect x="153" y="325" width="321" height="46" fill="#E0F0FA" rx="5"/>
+  <text x="313.5" y="355" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="500" text-anchor="middle" fill="#116399">… counter and ordered a</text>
+  <rect x="482" y="325" width="124" height="46" fill="#FFF0E0" rx="5"/>
+  <text x="544" y="355" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="middle" fill="#A64B0C">large</text>
+  <rect x="614" y="325" width="116" height="46" fill="#E0F0FA" rx="5"/>
+  <text x="672" y="355" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="500" text-anchor="middle" fill="#116399">cup</text>
+  <rect x="738" y="325" width="86" height="46" fill="#E0F0FA" rx="5"/>
+  <text x="781" y="355" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="500" text-anchor="middle" fill="#116399">of</text>
+  <line x1="835" y1="348" x2="861" y2="348" stroke="#435B70" stroke-width="2.4"/>
+  <path d="M870,348 l-10,-6 v12 Z" fill="#435B70"/>
+  <rect x="881" y="325" width="127" height="46" fill="#F2F6FA" rx="5"/>
+  <text x="944.5" y="355" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="middle" fill="#435B70">?</text>
+  <text x="32" y="413" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#435B70">Index</text>
+  <rect x="153" y="383" width="321" height="46" fill="#E0F0FA" rx="5"/>
+  <text x="313.5" y="413" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="21" font-weight="500" text-anchor="middle" fill="#116399">… counter and ordered a</text>
+  <rect x="482" y="383" width="124" height="46" fill="#F2F6FA" rx="5"/>
+  <text x="544" y="413" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="middle" fill="#536B7E">—</text>
+  <rect x="614" y="383" width="116" height="46" fill="#E0F0FA" rx="5"/>
+  <text x="672" y="413" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="500" text-anchor="middle" fill="#116399">cup</text>
+  <rect x="738" y="383" width="86" height="46" fill="#E0F0FA" rx="5"/>
+  <text x="781" y="413" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="500" text-anchor="middle" fill="#116399">of</text>
+  <line x1="835" y1="406" x2="861" y2="406" stroke="#435B70" stroke-width="2.4"/>
+  <path d="M870,406 l-10,-6 v12 Z" fill="#435B70"/>
+  <rect x="881" y="383" width="127" height="46" fill="#DEF3ED" rx="5"/>
+  <text x="944.5" y="413" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="middle" fill="#007463">coffee</text>
+</svg>

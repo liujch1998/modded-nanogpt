@@ -28,6 +28,7 @@ import torch
 from track_1_short.config import (
     HINTS_100B,
     INFGRAM_RECIPE,
+    L2P50,
     LR_COOLDOWN_FRAC,
     MODEL_DIM,
     TRACK2,
@@ -196,7 +197,11 @@ def run(infgram, infgram_pool, cleanup):
         return distributed_data_generator(
             args.train_files, TRAINING_STAGES[0].batch_size, TRAINING_STAGES[0].train_max_seq_len, batch_staging,
             infgram=infgram, infgram_pool=infgram_pool, transfers=transfers, warmup_hints=warmup and TRACK2,
+            shard_offset=3 if L2P50 and not warmup else 0,
         )
+
+    if L2P50:
+        from track_1_short.l2p50 import scorer
 
     def val_loader(staging=batch_staging, pool=None):
         if pool is None:
@@ -223,7 +228,8 @@ def run(infgram, infgram_pool, cleanup):
             cache_dir = os.getenv("INFGRAM_LINK_CACHE")
             if TRACK2:
                 mode = "direct lookup" if TRACK2_EAGER and not cache_dir else "packed links"
-                print0(f"Track 2 target 2.92, {mode}, eager capture={TRACK2_EAGER}, "
+                target = "Track L2p50 target 2.50" if L2P50 else "Track 2 target 2.92"
+                print0(f"{target}, {mode}, eager capture={TRACK2_EAGER}, "
                        f"validation targets={args.val_tokens}", console=True)
             print0("Preloading infgram and preparing shared index tables", console=True)
             link_builder = LinkBuilder(infgram, env.rank, env.world_size, preload=True, cache_dir=cache_dir,
@@ -383,14 +389,26 @@ def run(infgram, infgram_pool, cleanup):
             # validation. All timed loaders and model weights reset below.
             batch = warmup_batches.peek(step)
             with torch.no_grad():
-                uncompiled_model.prior.project(uncompiled_model.lm_head.weight.T)
+                # Only empty prior rows exist during warmup. Real index
+                # projections run after the timer starts for every seed.
+                uncompiled_model.prior.project(
+                    uncompiled_model.lm_head.weight.T,
+                    trigram_embeds=uncompiled_model.trigram_embeds if L2P50 else None)
                 uncompiled_model.eval()
                 # Repeat training tokens so rotary kernels see the validation shape too.
                 rows = val_tokens_per_rank
                 pos = torch.arange(rows, device=env.device) % len(batch.inputs)
                 spans = torch.arange(0, rows + 1, 2048, dtype=torch.int32, device=env.device)
+                cfg = training_manager.get_forward_args()
+                if L2P50:
+                    scorer.warmup(uncompiled_model, cfg, batch)
+                    cfg.scorer = scorer.Scorer(frozen=scorer.mlp(env.device).bfloat16().eval())
+                    hints = scorer.placeholders(batch.infgram_ids[pos])
+                else:
+                    hints = batch.infgram_ids[pos]
                 uncompiled_model(batch.inputs[pos], batch.targets[pos], spans, batch.ngram_ids,
-                                 training_manager.get_forward_args(), infgram_ids=batch.infgram_ids[pos])
+                                 cfg, infgram_ids=hints)
+                del cfg, hints
                 del pos, spans
                 uncompiled_model.train()
             del batch
@@ -481,15 +499,15 @@ def run(infgram, infgram_pool, cleanup):
                 if TRACK2:
                     # For end-only evaluation both splits pass through the
                     # transfer stream, which can count the secondary votes.
-                    queue = NativePool(infgram, reserved=workers // 2, spare=workers,
-                                       raw_votes=args.val_loss_every == 0)
+                    queue = NativePool(infgram, reserved=workers // (4 if L2P50 else 2), spare=workers,
+                                       raw_votes=not L2P50 and args.val_loss_every == 0)
                 else:
                     queue = NativePool(infgram, reserved=min(workers // 4, 6), spare=min(workers, 17))
             else:
                 queue = NativePool(infgram)
             infgram_pool = cleanup.enter_context(queue)
             if HINTS_100B and args.val_loss_every == 0:
-                infgram.reserve_validation(val_steps, val_tokens_per_rank, columns=queue.columns)
+                infgram.reserve_validation(min(3, val_steps) if L2P50 else val_steps, val_tokens_per_rank, columns=infgram.eval_columns if L2P50 else queue.columns)
                 if TRACK2:
                     # Prime the pinned allocator for the training queue. The
                     # timed loader still fetches every token and fills every ID.
@@ -497,12 +515,14 @@ def run(infgram, infgram_pool, cleanup):
                              for _ in range(PREP_SLACK_STEPS + 2)]
                     del slots
         transfers = InfgramTransfers(env.device, infgram_pool, infgram.threads,
-                                     validation_depth=val_steps if HINTS_100B else 1)
+                                     validation_depth=min(2, val_steps) if L2P50 else (val_steps if HINTS_100B else 1))
         cleanup.callback(transfers.close)
 
     if len(TRAINING_SEEDS) > 1:
         # The evaluation tables can grow once during publication.
         addresses = baked_addresses(uncompiled_model, training_manager.optimizer, step_graphs)
+    if L2P50:
+        calibrator = scorer.Calibrator(env.device)
     for trial, seed in enumerate(TRAINING_SEEDS):
         if len(TRAINING_SEEDS) > 1:
             print0(f"Independent initialization {trial + 1}/{len(TRAINING_SEEDS)}, seed={seed}", console=True)
@@ -520,8 +540,10 @@ def run(infgram, infgram_pool, cleanup):
             tail_averages = TailAverages(training_manager.optimizer, env.rank, value_embed_updates=is_update_step,
                                          total_steps=training_schedule.total_steps)
             if transfers is not None and args.val_loss_every == 0:
-                infgram.reserve_validation(val_steps, val_tokens_per_rank, columns=queue.columns)
+                infgram.reserve_validation(min(3, val_steps) if L2P50 else val_steps, val_tokens_per_rank, columns=infgram.eval_columns if L2P50 else queue.columns)
 
+        if L2P50:
+            calibrator.reset(seed)
         batches = ScheduledBatches(train_loader(), training_schedule, steps=range(training_schedule.total_steps))
         row_prefetch = prefetch_type(ngram_table, value_embed_pull, batches, range(training_schedule.total_steps),
                                      is_update_step, prefetch_staging)
@@ -574,6 +596,10 @@ def run(infgram, infgram_pool, cleanup):
             sampled_softmax.set_prefix_table(model.prefix_table.cpu().numpy())
         # Only input-dependent work can overlap training. All retrieval and data
         # transfer still runs under the timer, and model-dependent row pulls stay last.
+        # Queue the scorer's training examples before validation to let
+        # any remaining validation retrieval overlap the fit.
+        if L2P50:
+            calibration = scorer.prefetch(args.train_files, env.world_size, infgram, transfers)
         val_future = None
         if transfers is not None and args.val_loss_every == 0:
             val_future = transfers.prefetch_validation(val_loader, val_steps)
@@ -609,6 +635,12 @@ def run(infgram, infgram_pool, cleanup):
                     # validation reads every token (perf/value_embed_pull.py).
                     value_embed_pull.gather_replica()
                 uncompiled_model.complete_yarn_tables()
+                eval_cfg = training_manager.get_forward_args()
+                if L2P50 and last_step:
+                    model.eval()
+                    scorer.fit_scorer(calibrator, uncompiled_model, eval_cfg, args.train_files,
+                                      env.world_size, infgram, batch_staging, calibration)
+                    calibration = None
                 # On the clock (record #360): the table has no replica, so reading the val batches and pulling
                 # their n-gram rows is part of the run's cost. The cache holds one batch, so the untimed loop
                 # below lands each batch's rows again (same routes, no new exchange) right before its forward.
@@ -646,7 +678,7 @@ def run(infgram, infgram_pool, cleanup):
                             ngram_table.land(pull)
                             slots = ngram_table.slots(pull, slots)
                         val_loss += eval_model(batch.inputs, batch.targets, batch.cum_seqlens, slots,
-                                               training_manager.get_forward_args(), infgram_ids=batch.infgram_ids).mean()
+                                               eval_cfg, infgram_ids=batch.infgram_ids).mean()
                 val_loss /= val_steps
                 del val_batches, val_pulls
                 dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
@@ -667,6 +699,8 @@ def run(infgram, infgram_pool, cleanup):
                 # The checkpoint has no n-gram table: it is sharded across ranks and this saves rank 0 only.
                 if env.master_process and args.save_checkpoint:
                     log = dict(step=step, code=code, model=model.state_dict(), optimizer=training_manager.get_state())
+                    if L2P50:
+                        log["scorer"] = eval_cfg.scorer.frozen.state_dict()
                     directory = f"logs/{args.run_id}"
                     if len(TRAINING_SEEDS) > 1:
                         directory += f"/trial{trial + 1}_seed{seed}"
@@ -709,6 +743,9 @@ def run(infgram, infgram_pool, cleanup):
 
     print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
            f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
+    if L2P50:
+        # Release the graph's NCCL collective before shutting down NCCL.
+        calibrator.graph.reset()
     dist.destroy_process_group()
 
 

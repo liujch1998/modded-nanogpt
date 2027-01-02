@@ -44,7 +44,11 @@ struct Request {
 
 class LookupPool {
     const Index index;
-    const int support, minimum, columns, reserved, spare;
+#ifdef INFGRAM_L2P50
+    // Shared by this pool only. The cached index format stays unchanged.
+    std::vector<uint8_t> weights;
+#endif
+    const int support, minimum, reserved, spare;
     std::mutex mutex;
     std::condition_variable available;
     std::deque<Request *> train, validation;
@@ -77,9 +81,12 @@ class LookupPool {
             int error = 0;
             try {
                 Index reader = index;
+#ifdef INFGRAM_L2P50
+                if (!weights.empty()) reader.weights = weights.data();
+#endif
                 reader.validation = task->validation;
                 error = !reader.segment(task->input + span.start, span.length, task->method, support,
-                                        minimum, task->output + i64(span.start) * columns, span.from, span.stop);
+                                        minimum, task->output + i64(span.start) * reader.columns(support), span.from, span.stop);
             } catch (...) {
                 error = 2;
             }
@@ -94,10 +101,16 @@ class LookupPool {
 
 public:
     LookupPool(Index index, int support, int minimum, int reserved, int spare) :
-        index(index), support(support), minimum(minimum), columns(index.columns(support)),
+        index(index), support(support), minimum(minimum),
         reserved(reserved), spare(spare) {}
 
     void start(int count) {
+#ifdef INFGRAM_L2P50
+        if (index.directory && index.match_info && support == 20) {
+            weights.resize(50257);
+            for (unsigned id = 0; id < weights.size(); ++id) weights[id] = index.rarity(id);
+        }
+#endif
         workers.reserve(count);
         for (int i = 0; i < count; ++i) workers.emplace_back(&LookupPool::work, this);
     }

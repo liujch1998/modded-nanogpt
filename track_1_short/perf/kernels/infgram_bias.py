@@ -11,7 +11,7 @@ import torch
 import triton
 import triton.language as tl
 
-from track_1_short.config import NEIGHBORS, RECENT_BASE, RECENT_SIZE
+from track_1_short.config import L2P50, NEIGHBORS, RECENT_BASE, RECENT_SIZE
 from track_1_short.perf.kernels.infgram_bins import NUM_CLASSES
 
 BIAS_ROWS = NUM_CLASSES * 20
@@ -143,15 +143,21 @@ def shift_grad(dy: torch.Tensor, ids: torch.Tensor, groups: torch.Tensor, pos: t
                                              dy.size(1), ids.size(1), BIAS_ROWS, pos is not None, 256)
     # Common candidates and confidence classes attract many concurrent
     # atomics. Accumulate into 16 independent shards, then sum each row.
-    count = RECENT - NEIGHBOR
+    count = (BIAS_SIZE if L2P50 else RECENT) - NEIGHBOR
     partial = db.new_zeros((count, GRAD_SHARDS))
     _neighbors[(triton.cdiv(n * NEIGHBORS, 256),)](
         None, dy, ids, None, pos, partial, scale * NEIGHBOR_SCALE, n, dy.size(1), ids.size(1), NEIGHBOR_BASE, NEIGHBORS,
         0, NEIGHBOR_TOK - NEIGHBOR, pos is not None, True, GRAD_SHARDS, 256)
-    _combine[(triton.cdiv(count, 128),)](partial, db, NEIGHBOR, count, GRAD_SHARDS, 128)
-    _recent_grad[(triton.cdiv(n * RECENT_SIZE, 256),)](
-        dy, ids, groups, pos, db, scale, n, dy.size(1), ids.size(1), RECENT_BASE, RECENT_SIZE,
-        RECENT, RECENT_SCORE, RECENT_TOK, pos is not None, 256)
+    if L2P50:
+        _recent_grad[(triton.cdiv(n * RECENT_SIZE, 256),)](
+            dy, ids, groups, pos, partial, scale, n, dy.size(1), ids.size(1), RECENT_BASE, RECENT_SIZE,
+            RECENT - NEIGHBOR, RECENT_SCORE - NEIGHBOR, RECENT_TOK - NEIGHBOR, pos is not None, GRAD_SHARDS, 256)
+        _combine[(triton.cdiv(count, 128),)](partial, db, NEIGHBOR, count, GRAD_SHARDS, 128)
+    else:
+        _combine[(triton.cdiv(count, 128),)](partial, db, NEIGHBOR, count, GRAD_SHARDS, 128)
+        _recent_grad[(triton.cdiv(n * RECENT_SIZE, 256),)](
+            dy, ids, groups, pos, db, scale, n, dy.size(1), ids.size(1), RECENT_BASE, RECENT_SIZE,
+            RECENT, RECENT_SCORE, RECENT_TOK, pos is not None, 1, 256)
     return db
 
 
@@ -305,7 +311,7 @@ def _recent(U, LOGITS, IDS, CELLS, BIAS, POS, GROUPS, N, V: tl.constexpr, S: tl.
 @triton.jit
 def _recent_grad(DY, IDS, GROUPS, POS, DB, SCALE, N, V: tl.constexpr, S: tl.constexpr,
                  START: tl.constexpr, K: tl.constexpr, KEY: tl.constexpr, LEVEL: tl.constexpr, TOKEN: tl.constexpr,
-                 SAMPLED: tl.constexpr, BLOCK: tl.constexpr):
+                 SAMPLED: tl.constexpr, SHARDS: tl.constexpr, BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     row = i // K
     group = tl.load(GROUPS + N * 24 + i, i < N * K, other=-1)
@@ -316,6 +322,8 @@ def _recent_grad(DY, IDS, GROUPS, POS, DB, SCALE, N, V: tl.constexpr, S: tl.cons
     else:
         col = token
     grad = tl.load(DY + row.to(tl.int64) * V + col, valid, other=0.).to(tl.float32) * SCALE
-    tl.atomic_add(DB + KEY + group % 8192, grad, valid, sem="relaxed")
-    tl.atomic_add(DB + LEVEL + group // 8192, grad, valid, sem="relaxed")
-    tl.atomic_add(DB + TOKEN + token, grad, valid, sem="relaxed")
+    # Split the highly contended buckets for recent words by query row.
+    shard = (i ^ row) % SHARDS
+    tl.atomic_add(DB + (KEY + group % 8192) * SHARDS + shard, grad, valid, sem="relaxed")
+    tl.atomic_add(DB + (LEVEL + group // 8192) * SHARDS + shard, grad, valid, sem="relaxed")
+    tl.atomic_add(DB + (TOKEN + token) * SHARDS + shard, grad, valid, sem="relaxed")

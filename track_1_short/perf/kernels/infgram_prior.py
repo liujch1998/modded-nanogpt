@@ -10,7 +10,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from track_1_short.sampled_softmax import ALL_CANDIDATE_COUNTS
+from track_1_short.config import L2P50
+from track_1_short.sampled_softmax import ALL_CANDIDATE_COUNTS, candidate_groups
 
 # Train with an additive log-ratio for the last token and the last two.
 BIGRAM_SCALE = 0.7 / 16
@@ -315,8 +316,12 @@ def unigram_shifts(frequencies, tokens_per_rank, candidate_counts):
     # The sampled vocabulary includes all distinct targets (about 3900
     # per 16,384 tokens) and a uniform sweep of the remaining IDs. Correct
     # for the different probabilities of being included as a negative.
-    distinct = 3900 * (tokens_per_rank / 16384) ** .78
+    total = tokens_per_rank
     for p in candidate_counts:
+        groups = candidate_groups(p)
+        p //= groups
+        tokens_per_rank = total // groups
+        distinct = 3900 * (tokens_per_rank / 16384) ** .78
         q = np.clip((p - distinct) / (len(base) - distinct), 0.02, 0.999)
         inclusion = 1 - (1 - q) * np.exp(-frequencies * tokens_per_rank)
         shifts.append(base - np.log(inclusion))
@@ -349,6 +354,15 @@ def _association_rows(pairs):
     _project_lifts[(triton.cdiv(matrix.numel(), 1024),)](
         pairs, matrix, matrix.numel(), stride, width, lags, 1024)
     return matrix
+
+
+@triton.jit
+def _project_trigrams(LIFTS, BASE, OUTPUT, N, V: tl.constexpr, BLOCK: tl.constexpr):
+    j = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    lift = tl.load(LIFTS + j, j < N, other=0).to(tl.float32) / 16.
+    freq = tl.load(BASE + j % V).to(tl.float32) + 5.
+    row = tl.exp(1.5 * tl.log(tl.maximum(lift, .001))) + .21 * tl.minimum(0., lift)
+    tl.store(OUTPUT + j, row * tl.exp(freq * .4), j < N)
 
 
 class IndexPrior(nn.Module):
@@ -410,7 +424,7 @@ class IndexPrior(nn.Module):
         assert start == len(storage)
 
     @torch.no_grad()
-    def project(self, random_rows):
+    def project(self, random_rows, value_embeds=None, trigram_embeds=None):
         """Project directional associations onto the initial random token vectors.
 
         Use half the channels for common followers and half for common
@@ -429,7 +443,7 @@ class IndexPrior(nn.Module):
         def gather(local):
             if size == 1:
                 return local.float()
-            full = local.new_empty(n, dim)
+            full = local.new_empty(len(local) * size, dim)
             dist.all_gather_into_tensor(full, local)
             return full.float()
 
@@ -466,10 +480,29 @@ class IndexPrior(nn.Module):
         # incoming representation and a predecessor its outgoing one.
         forward = project_direction(out, inc)
         reverse = project_direction(inc, out)
+        if trigram_embeds is not None:
+            # A row describes the typical next tokens after a common pair.
+            # Pool those tokens' incoming projections for the extra input.
+            # Slice the rows over ranks just as in the token projection.
+            assert len(self.triples) % size == 0
+            block = len(self.triples) // size
+            rows = self.triples[rank * block:(rank + 1) * block]
+            lifted = torch.empty_like(rows, dtype=torch.bfloat16)
+            _project_trigrams[(triton.cdiv(rows.numel(), 2048),)](
+                rows, self.unigram[0], lifted, rows.numel(), n, 2048)
+            chunk_rows = F.normalize((lifted @ reverse.bfloat16()).float())
+            context = whiten(center(gather(chunk_rows.bfloat16())))
+            trigram_embeds[:-1].copy_(context * 12.)
+            trigram_embeds[-1].zero_()  # trigram_rows returns -1 for a missing key
         forward, reverse = aggregate(out, reverse), aggregate(inc, forward)
+        if value_embeds is not None:
+            # Give the two separate attention layers directional associations.
+            for plane, direction in zip(value_embeds.view(-1, n, dim), (forward, reverse)):
+                plane.copy_(direction * 4)
         left, right = forward[:, :dim // 2], reverse[:, dim // 2:]
         rows = center(torch.cat((left, right), dim=1))
-        return rows * (0.065 * dim ** .5)
+        # Preserve the norm of the Track 2 initialization in the wider model.
+        return rows * (0.065 * (256 if L2P50 else dim) ** .5)
 
     def context(self, inputs, eos=50256):
         """One row per prior, or -1 for a missing context. Run before splitting validation into slabs."""

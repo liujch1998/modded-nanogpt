@@ -27,13 +27,15 @@ from track_1_short.perf.kernels.cross_entropy import (
     _ce_logit_gemm,
     compile_ce_kernel,
 )
-from track_1_short.sampled_softmax import ALL_CANDIDATE_COUNTS
+from track_1_short.sampled_softmax import ALL_CANDIDATE_COUNTS, candidate_groups
 
 # The kernel's 8-wide shared-memory and grad stores need P % (BLOCK_SIZE * 8) == 0.
-for _p in ALL_CANDIDATE_COUNTS:
+_widths = set(ALL_CANDIDATE_COUNTS)
+_widths.update(p // candidate_groups(p) for p in ALL_CANDIDATE_COUNTS)
+for _p in _widths:
     assert _p % (CE_KERNEL_BLOCK_SIZE * 8) == 0, f"candidate count {_p} is not a legal CE width"
 # P -> the CE kernel compiled at VOCAB_SIZE = P. Built once at import (nvrtc, off the clock), never mutated.
-SAMPLED_CE_KERNELS = {p: compile_ce_kernel(p) for p in ALL_CANDIDATE_COUNTS}
+SAMPLED_CE_KERNELS = {p: compile_ce_kernel(p) for p in sorted(_widths)}
 
 
 @torch.library.custom_op("nanogpt::sampled_ce_fwd_bwd", mutates_args={"losses", "grad_input"})

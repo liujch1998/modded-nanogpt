@@ -4,7 +4,7 @@ import threading
 
 import torch
 
-from track_1_short.config import TRACK2
+from track_1_short.config import L2P50, TRACK2
 
 
 class Request:
@@ -33,7 +33,7 @@ class NativePool:
     """A single context-managed set of workers for a preloaded index."""
 
     def __init__(self, engine, *, reserved=None, spare=None, raw_votes=False):
-        if raw_votes and not (TRACK2 and engine.match_info and engine.support == 20):
+        if raw_votes and not (TRACK2 and not L2P50 and engine.match_info and engine.support == 20):
             raise ValueError("Raw votes require the Track 2 hint layout")
         self.raw_votes = raw_votes
         self.columns = 28 + 160 + 32 if raw_votes else engine.columns
@@ -68,7 +68,8 @@ class NativePool:
         return self
 
     def submit_batch(self, ids, bounds, output, method, validation):
-        if (output.shape != (len(ids), self.columns) or output.dtype != torch.int32
+        width = self.engine.eval_columns if L2P50 and validation else self.columns
+        if (output.shape != (len(ids), width) or output.dtype != torch.int32
                 or not output.is_contiguous() or output.device.type != "cpu"):
             raise ValueError("Invalid native lookup output buffer")
         job = Request(self, ids, output)

@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 from track_1_short import data
-from track_1_short.config import HINT_COLUMNS, RECENT_BASE, TRACK2, TRACK2_EAGER
+from track_1_short.config import HINT_COLUMNS, L2P50, RECENT_BASE, TRACK2, TRACK2_EAGER
 from track_1_short.infgram import Infgram, NativePool
 
 
@@ -116,7 +116,7 @@ class InfgramTests(unittest.TestCase):
         with NativePool(engine) as pool:
             for x, reference in [(seq, baseline), (edited, expected)]:
                 result = engine.submit(pool, x, [0, len(x)], training=True).result()
-                torch.testing.assert_close(result, reference)
+                torch.testing.assert_close(result, reference[:, :HINT_COLUMNS])
         # The packed inverse stores the same low bits, including when
         # separate rank ranges build disjoint entries in one buffer.
         packed = np.zeros(3 * len(a), dtype=np.uint8)
@@ -133,11 +133,11 @@ class InfgramTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             engine.use_links(links, engine._minima, packed[:-1])
         engine.use_links(links, engine._minima, np.full_like(packed, 255))
-        torch.testing.assert_close(engine(seq, [0, len(seq)], training=True), baseline)
+        torch.testing.assert_close(engine(seq, [0, len(seq)], training=True), baseline[:, :HINT_COLUMNS])
         # Out-of-range suggestions must resume normal suffix search.
         wrong = np.full(len(a), 2**32 - 1, dtype=np.uint32)
         engine.use_links(engine._links, engine._minima, wrong)
-        torch.testing.assert_close(engine(seq, [0, len(seq)], training=True), baseline)
+        torch.testing.assert_close(engine(seq, [0, len(seq)], training=True), baseline[:, :HINT_COLUMNS])
 
     def test_handles_equal_capped_links(self):
         tokens = np.array([65535] + [2] * 165 + [1, 2, 3, 4, 5], dtype="<u2")
@@ -180,6 +180,16 @@ class InfgramTests(unittest.TestCase):
         engine = Infgram(self.path, match_info=True, threads=2)
         x = [7, 1, 2, 7, 1, 2]
         y = engine(x, [0, 3, 6], training=True)
+        if L2P50:
+            # L2p50 samples fewer secondary votes during training.
+            train = y
+            y = engine(x, [0, 3, 6], training=False)[:, :HINT_COLUMNS]
+            torch.testing.assert_close(y[:, :28], train[:, :28])
+            secondary = train[2, 28:RECENT_BASE]
+            observed = secondary[secondary >= 0] & 65535
+            self.assertEqual(len(observed),16)
+            self.assertEqual(len(set(observed.tolist())),16)
+            self.assertTrue(set(observed.tolist()) <= set(range(201,233)))
         self.assertTrue(torch.equal(y[:3], y[3:]))
         main = set(y[2, :20].tolist())
         self.assertEqual(len(main), 20)
@@ -195,7 +205,7 @@ class InfgramTests(unittest.TestCase):
         engine.build_links(links, 0, engine.tokens.size)
         engine.use_links(links)
         with NativePool(engine) as workers:
-            torch.testing.assert_close(engine.submit(workers, x, [0, 3, 6], training=False).result(), y)
+            torch.testing.assert_close(engine.submit(workers, x, [0, 3, 6], training=False).result()[:, :HINT_COLUMNS], y)
 
     def test_neighbors_exclude_primary_interval(self):
         # For 7,1,2 the unique 3-token match would suggest 101. Method 5
@@ -221,7 +231,7 @@ class InfgramTests(unittest.TestCase):
         engine.build_links(links, 0, engine.tokens.size)
         engine.use_links(links)
         with NativePool(engine) as workers:
-            torch.testing.assert_close(engine.submit(workers, x, [0, 3, 6], training=False).result(), y)
+            torch.testing.assert_close(engine.submit(workers, x, [0, 3, 6], training=False).result()[:, :HINT_COLUMNS], y)
 
 
     def test_recent_tokens_follow_only_the_current_segment_prefix(self):
@@ -238,11 +248,11 @@ class InfgramTests(unittest.TestCase):
         self.assertTrue((packed[5, 1:] == -1).all())
         for end in range(1, 6):
             prefix = engine(x[:end], [0, end], training=False)
-            torch.testing.assert_close(prefix, result[:end])
+            torch.testing.assert_close(prefix[:, :HINT_COLUMNS], result[:end])
         engine.build_directory()
         with NativePool(engine) as workers:
             actual = engine.submit(workers, x, [0, 5, 8], training=False).result()
-            torch.testing.assert_close(actual, result)
+            torch.testing.assert_close(actual[:, :HINT_COLUMNS], result)
 
     @unittest.skipUnless(TRACK2, "Track 2 scans fewer secondary neighbors during training")
     def test_neighbor_budget_per_request(self):
@@ -306,10 +316,11 @@ class InfgramTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(Infgram.from_env())
             os.environ.update(INFGRAM_EMB="1", INFGRAM_INDEX=str(self.path))
-            expected = 16 if TRACK2_EAGER else (10 if TRACK2 else 24)
+            cached = 13 if L2P50 else (10 if TRACK2 else 24)
+            expected = 16 if TRACK2_EAGER else cached
             self.assertEqual(Infgram.from_env().threads, expected)
             os.environ["INFGRAM_LINK_CACHE"] = str(self.path)
-            self.assertEqual(Infgram.from_env().threads, 10 if TRACK2 else 24)
+            self.assertEqual(Infgram.from_env().threads, cached)
             os.environ["INFGRAM_THREADS"] = "2"
             engine = Infgram.from_env()
             self.assertEqual(engine.threads, 2)
@@ -513,9 +524,9 @@ class InfgramTests(unittest.TestCase):
         self.assertEqual(full[8, 21:28].tolist(), [2, 4, 3, 0, 1, 3, 1])
         for n in range(1, len(ids)):
             prefix = engine(ids[:n], [0, n], training=False)
-            self.assertTrue(torch.equal(prefix, full[:n]))
+            self.assertTrue(torch.equal(prefix[:, :HINT_COLUMNS], full[:n]))
         separate = engine(ids, [0, 6, len(ids)], training=True)
-        self.assertTrue(torch.equal(separate[6:], engine(ids[6:], [0, 4], training=False)))
+        self.assertTrue(torch.equal(separate[6:], engine(ids[6:], [0, 4], training=False)[:, :HINT_COLUMNS]))
         self.assertFalse(separate[7, 21:28].any())
 
     def test_directory_preserves_boundaries_and_is_per_index(self):

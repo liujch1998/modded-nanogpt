@@ -3,10 +3,14 @@ from itertools import accumulate, pairwise
 
 import torch
 
-from track_1_short.config import HINTS_100B, SCHEDULE_GROWTH_STAGE, SCHEDULE_GROWTH_STEPS, TRACK2, USE_HINTS, TrainingStage
+from track_1_short.config import HINTS_100B, L2P50, SCHEDULE_GROWTH_STAGE, SCHEDULE_GROWTH_STEPS, TRACK2, USE_HINTS, TrainingStage
 
 # The lr cooldown decays linearly to this absolute multiplier (record #360's code; its README says 0.20).
 LR_FLOOR = 0.8 if TRACK2 else (1.0 if HINTS_100B else 0.30)
+
+if L2P50:
+    LR_FLOOR = 0.244
+
 
 class TrainingSchedule:
     """
@@ -76,7 +80,9 @@ class TrainingSchedule:
 
 
 def get_rail_beta(step: int, total_steps: int, beta_warmup_steps=110 if USE_HINTS else 240,
-                  beta_cooldown_steps=23 if USE_HINTS else 50, beta_min=0.58 if TRACK2 else 0.85, beta_max=0.93):
+                  beta_cooldown_steps=60 if L2P50 else (23 if USE_HINTS else 50),
+                  beta_min=0.77 if L2P50 else (0.58 if TRACK2 else 0.85),
+                  beta_max=0.914 if L2P50 else 0.93):
     """ANVIL's fast-rail beta, also its Nesterov lookahead: linear warmup from beta_min to beta_max,
     flat for the bulk of the run, linear cooldown back over the last beta_cooldown_steps."""
     beta_cd_start = total_steps - beta_cooldown_steps

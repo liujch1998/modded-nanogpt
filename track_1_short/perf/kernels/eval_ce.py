@@ -29,8 +29,8 @@ def _score(raw, base, mask, col, valid, tables, offsets, g, extra):
 
 
 @triton.jit
-def _eval_ce(LOGITS, TARGETS, MASK, BASE, IDS, TABLES, CELLS, OUT, V: tl.constexpr, W: tl.constexpr,
-             BLOCK: tl.constexpr):
+def _eval_ce(LOGITS, TARGETS, MASK, BASE, IDS, TABLES, CELLS, OUT, LOGP, IDS_OUT, MEMBERS, WEIGHT, BOOST,
+             K: tl.constexpr, V: tl.constexpr, W: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     y = tl.load(TARGETS + row).to(tl.int32)
     raw = LOGITS + row.to(tl.int64) * V
@@ -60,6 +60,49 @@ def _eval_ce(LOGITS, TARGETS, MASK, BASE, IDS, TABLES, CELLS, OUT, V: tl.constex
         b = ((word >> 4) - 7).to(tl.float32)
         lo += a * tl.abs(a) * (weights[k] / 16.)
         hi += b * tl.abs(b) * (weights[k] / 16.)
+    if K:
+        # Keep a winner per residue while normalizing over the whole
+        # vocabulary. Each CUDA block handles one stripe of 2048 IDs.
+        stripe = tl.program_id(1)
+        extra = tl.where((tl.arange(0, BLOCK) & 1024) == 0, lo, hi)
+        acc = tl.full((BLOCK,), 0., tl.float32)
+        picked = tl.full((BLOCK,), 0., tl.float32)
+        winning = tl.full((BLOCK,), -100., tl.float32)
+        best = tl.full((BLOCK,), 0, tl.int32)
+        weighted = tl.full((BLOCK,), 0., tl.float32)
+        pos = row*K + stripe*BLOCK + tl.arange(0, BLOCK)
+        # Promote recently observed words for selection only. Their
+        # probabilities and the full-vocabulary normalizer are unchanged.
+        if MEMBERS is not None:
+            members = tl.load(MEMBERS + pos)
+            recent = tl.full((BLOCK,), 0., tl.float32)
+        priority = winning
+        for group in range(0, tl.cdiv(V, K)):
+            col = group * K + stripe * BLOCK + tl.arange(0, BLOCK)
+            score = _score(raw, BASE, mask, col, col < V, TABLES, offsets, g, extra)
+            prob = tl.where(col < V, tl.exp(score), 0.)
+            acc += prob
+            weighted += prob * score
+            key = score
+            if MEMBERS is not None:
+                seen = ((members >> group) & 1).to(tl.float32)
+                key = score + BOOST * seen
+            update = (col < V) & (key > priority)
+            priority = tl.where(update, key, priority)
+            if MEMBERS is not None:
+                recent = tl.where(update, seen, recent)
+            winning = tl.where(update, score, winning)
+            best = tl.where(update, col, best)
+            picked = tl.where(col == y, score, picked)
+        slot = (row * (K // BLOCK) + stripe) * 3
+        tl.store(OUT + slot, tl.sum(picked, 0))
+        tl.store(OUT + slot + 1, tl.sum(acc, 0))
+        tl.store(OUT + slot + 2, tl.sum(weighted, 0))
+        if MEMBERS is not None:
+            tl.store(WEIGHT + pos, recent)
+        tl.store(LOGP + pos, winning)
+        tl.store(IDS_OUT + pos, best)
+        return
     extra = (lo, hi)
 
     # The softcap bounds each logit by 36. Direct fp32 exponentiation
@@ -76,7 +119,7 @@ def _eval_ce(LOGITS, TARGETS, MASK, BASE, IDS, TABLES, CELLS, OUT, V: tl.constex
     tl.store(OUT + row, tl.log(tl.sum(acc, axis=0)) - target)
 
 
-def eval_ce(logits, targets, mask, prior, ids, cells=None):
+def eval_ce(logits, targets, mask, prior, ids, cells=None, *, buckets=0, members=None, boost=0.):
     """Add the static priors, softcap, mask and normalize over all classes in one read."""
     n, vocab = logits.shape
     width = 2 * prior.extra.size(-1)
@@ -87,7 +130,22 @@ def eval_ce(logits, targets, mask, prior, ids, cells=None):
     assert targets.shape == (n,) and all(t.size(1) == vocab for t in tables[:5])
     assert cells is None or (cells.shape == (n,) and cells.is_contiguous())
     assert all(t.is_contiguous() for t in (logits, targets, mask, prior.unigram, *ids, *tables))
+    if buckets:
+        assert 2048 <= buckets <= vocab and buckets % 2048 == 0
+        partial = logits.new_empty((n, buckets // 2048, 3), dtype=torch.float32)
+        logp = partial.new_empty((n, buckets))
+        winners = partial.new_empty((n, buckets), dtype=torch.int32)
+        if members is not None:
+            assert members.shape == (n, buckets) and vocab <= buckets * 32
+        weight = torch.empty_like(logp) if members is not None else None
+        _eval_ce[(n, buckets // 2048)](logits, targets, mask, prior.unigram[0], ids, tables, cells,
+                                       partial, logp, winners, members, weight, boost, buckets, vocab, width, 2048, num_warps=8)
+        target, total, weighted = partial.sum(1).unbind(1)
+        log_z = total.log()
+        stats = torch.stack([log_z, log_z - weighted / total], dim=1)
+        result = log_z - target, stats, logp.sub_(log_z[:, None]), winners
+        return (*result, weight) if members is not None else result
     out = logits.new_empty(n, dtype=torch.float32)
-    _eval_ce[(n,)](logits, targets, mask, prior.unigram[0], ids, tables, cells, out, vocab,
+    _eval_ce[(n,)](logits, targets, mask, prior.unigram[0], ids, tables, cells, out, None, None, None, None, 0., 0, vocab,
                    width, 1024, num_warps=4)
     return out

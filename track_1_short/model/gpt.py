@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from track_1_short.config import HINTS_100B, MODEL_DIM, TRACK2, TRACK2_EAGER, USE_HINTS
+from track_1_short.config import HINT_COLUMNS, HINTS_100B, L2P50, MODEL_DIM, TRACK2, TRACK2_EAGER, USE_HINTS
 from track_1_short.model.infgram_hints import InfgramHints
 from track_1_short.perf.kernels.eval_ce import eval_ce
 from track_1_short.perf.kernels.residual_blend import blend
@@ -34,6 +34,9 @@ from track_1_short.perf.kernels.value_embed import value_embed_lookup
 from track_1_short.perf.residual_fusion import rms_norm_with_head, scale, scale_add
 from track_1_short.sampled_softmax import SampledLoss
 
+if L2P50:
+    from track_1_short.l2p50.segmented import SegmentedCrossEntropy
+
 # The original layers follow record #360 (ANVIL2), including @YouJiacheng's
 # gated skip from layer 3 into layer 6. The residual positions index the gates
 # and cached skips. Track 2 runs four attention blocks and four MLPs. Its eight
@@ -41,11 +44,14 @@ from track_1_short.sampled_softmax import SampledLoss
 NUM_LAYERS = 11
 NO_ATTN_LAYERS = (1, 2, 4, 5, 6, 7, 9) if TRACK2 else (4, 6, 7, 9)
 NO_MLP_LAYERS = (1, 2, 4, 5, 6, 7, 9) if TRACK2 else (7,)
+if L2P50:
+    NO_ATTN_LAYERS = (4, 6, 7)
+    NO_MLP_LAYERS = (4, 6, 7)
 ATTN_LAYERS = tuple(i for i in range(NUM_LAYERS) if i not in NO_ATTN_LAYERS)
 MLP_LAYERS = tuple(i for i in range(NUM_LAYERS) if i not in NO_MLP_LAYERS)
 # Long sliding window (with a partial key offset) on these layers, short on the other attention layers.
 LONG_WINDOW_LAYERS = (3, 10)
-PAIRED_HEAD_LAYERS = (0,) if TRACK2 else (0, 2, 5)
+PAIRED_HEAD_LAYERS = (0,) if TRACK2 and not L2P50 else (0, 2, 5)
 
 # Mixed head widths, from record #360. The long-window layers keep full-width d_qk = 128 query/key
 # heads; every other attention layer runs d_qk = 64 with a fully rotating rotary. The HALF_V_LAYERS
@@ -53,7 +59,7 @@ PAIRED_HEAD_LAYERS = (0,) if TRACK2 else (0, 2, 5)
 # no attention. The banks keep full-width (128) heads: a narrow layer reads the leading 64 of each
 # head's Q/K/V rows and of each head's O columns, and the rest never get a gradient.
 WIDE_QK_LAYERS = LONG_WINDOW_LAYERS
-HALF_V_LAYERS = (8,) if TRACK2 else (1, 8)
+HALF_V_LAYERS = (8,) if TRACK2 and not L2P50 else (1, 8)
 NARROW_QK_LAYERS = tuple(i for i in ATTN_LAYERS if i not in WIDE_QK_LAYERS + HALF_V_LAYERS)
 NARROW_HEAD_DIM = 64  # the narrow query/key heads' width, and the halved value/output heads'
 # Softmax scales at the start of training (YaRN grows them with the window): the narrow layers' from
@@ -115,6 +121,9 @@ NUM_MLP_SLOTS = len(MLP_LAYERS) if TRACK2 else 12
 # MLP hidden size, cut from 4 * 768 = 3072 in record #360.
 MLP_HIDDEN_DIM = (768 if TRACK2 else 1024) if HINTS_100B else (1792 if USE_HINTS else 2816)
 
+if L2P50:
+    MLP_HIDDEN_DIM = 1536
+
 # Static FP8 scales of the attention projection's input (e4m3, saturates entries beyond |8|) and of
 # its incoming gradient, both from record #360.
 FP8_ATTN_X_SCALE = 8.0 / 448.0
@@ -148,6 +157,7 @@ class ForwardScheduleConfig:
     train_max_seq_len: int  # longest attention segment in a training batch
     # Training only: the candidate set when this step's loss is a sampled softmax; None = full softmax.
     sampled_loss: SampledLoss | None = None
+    scorer: object | None = None  # optional callable for uncompiled L2p50 inference
 
 class GPT(nn.Module):
     """Training runs projections in FP8. Validation uses BF16 with an FP8 output projection in Track 2."""
@@ -204,6 +214,11 @@ class GPT(nn.Module):
         self.prior = prior
         if TRACK2 and prior is None:
             self.prior = IndexPrior(self.vocab_size, device=device, extra_rows=EXTRA_ROWS, defer_extra=True)
+        if L2P50:
+            # This input projection depends on the initialization seed.
+            # Keep it in checkpoints along with the learned parameters.
+            self.register_buffer("trigram_embeds", torch.zeros(
+                len(self.prior.triples) + 1, model_dim, dtype=torch.bfloat16, device=device))
         # Auto-label parameters
         for name, param in self.named_parameters():
             param.label = name.replace('.weight', '')
@@ -613,7 +628,9 @@ class GPT(nn.Module):
                 else:
                     x = x + self.embed(infgram_ids).mean(dim=-2)
             else:
-                hints = self.hints(self.embed.weight, infgram_ids)
+                # During scoring, only the first HINT_COLUMNS feed the Transformer.
+                model_hints = infgram_ids[:, :HINT_COLUMNS].contiguous() if L2P50 else infgram_ids
+                hints = self.hints(self.embed.weight, model_hints)
                 x = self.hints.inject(x, hints, 0)
 
         # Hashed n-gram embedding: each token's bigram row and trigram row, each times its own +-1 sign
@@ -652,6 +669,9 @@ class GPT(nn.Module):
             bigram_gates,
         )
 
+        if L2P50:
+            rows = self.prior.trigram_rows(input_seq)
+            x = x + self.trigram_embeds[rows][None] * bigram_gates[0]
         # Initialize residual stream with pre-layer-0 bigram injection
         if x0_bigram is not None:
             x = x0.clone()
@@ -838,6 +858,8 @@ class GPT(nn.Module):
         if hints is not None:
             x = self.hints.inject(x, hints, 2)
             cells, bias = hints.cells, self.hints.bias
+        if schedule_cfg.scorer is not None:
+            return schedule_cfg.scorer(self, norm(x), input_seq, target_seq, infgram_ids, cells)
         return self._loss(norm(x), input_seq, target_seq, mtp_weights, prefix_weight, schedule_cfg.sampled_loss,
                           infgram_ids, cells, bias)
 
@@ -855,7 +877,8 @@ class GPT(nn.Module):
         if self.training and sampled_loss is not None:
             # Targets and prefix targets arrive as positions in the candidate set, built on the host.
             n = target_seq.size(0)
-            loss_per_token = SampledSoftcappedCrossEntropy.apply(
+            op = SegmentedCrossEntropy if L2P50 and sampled_loss.vocab_pos.ndim == 2 else SampledSoftcappedCrossEntropy
+            loss_per_token = op.apply(
                 x.view(-1, x.size(-1)), mtp_weights, sampled_loss.target_pos[:n], sampled_loss.prefix_pos[:n],
                 prefix_weight, self.lm_head.weight, sampled_loss.rows, sampled_loss.rows_t, sampled_loss.vocab_pos,
                 self.lm_head.x_s, self.lm_head.w_s, self.lm_head.grad_s, hint_ids, cells, bias, prior,
@@ -985,7 +1008,9 @@ class GPT(nn.Module):
 
     @torch.no_grad()
     def initialize_context_embeddings(self):
-        rows = self.prior.project(self.lm_head.weight.T)
+        values = self.value_embeds if L2P50 else None
+        trigrams = self.trigram_embeds if L2P50 else None
+        rows = self.prior.project(self.lm_head.weight.T, values, trigrams)
         self.embed.weight.copy_(rows)
         self.lm_head.weight.copy_(rows.T)
         quantize_lm_head_dual(self.lm_head.weight, self._lm_head_f8_row, self._lm_head_f8_col, self._lm_head_inv_w_s)

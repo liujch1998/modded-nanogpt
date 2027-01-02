@@ -143,6 +143,10 @@ public:
 #include "infgram_neighbors.h"
 #include "infgram_recent.h"
 
+#ifdef INFGRAM_L2P50
+#include "l2p50/contexts.h"
+#endif
+
 struct Index {
     const uint16_t *tokens;
     const uint8_t *table;
@@ -168,7 +172,11 @@ struct Index {
     // Other support sizes remain available for tests.
     int columns(int support) const {
         if (!match_info) return support;
-        return support + 8 + (support == 20 ? neighbor_columns() + RecentTokens::capacity : 0);
+        int extra = neighbor_columns() + RecentTokens::capacity;
+#ifdef INFGRAM_L2P50
+        if (validation) extra += ContextVotes::columns;
+#endif
+        return support + 8 + (support == 20 ? extra : 0);
     }
 
     i64 offset(i64 rank) const {
@@ -180,7 +188,7 @@ struct Index {
 
     // Count directory samples starting at this ID. Sampling once per
     // 512 suffixes gives the same coarse unigram feature in both paths.
-    int frequency(unsigned id) const {
+    i64 samples_of(unsigned id) const {
         unsigned key = __builtin_bswap16(id);
         i64 samples;
         if (directory) {
@@ -202,6 +210,25 @@ struct Index {
             if (lo < 0 || hi < lo) return -1;
             samples = hi - lo;
         }
+        return samples;
+    }
+
+#ifdef INFGRAM_L2P50
+    const uint8_t *weights = nullptr;
+
+    // Rounded inverse-frequency feature derived from the same directory
+    // as the recent-token bucket. The bound keeps packed additions exact.
+    unsigned rarity(unsigned id) const {
+        if (weights) return weights[id];
+        double p = std::max(1e-9, double(samples_of(id)) * Prefix::stride / count);
+        double x = std::max(0.1, -std::log(p) - 3.9);
+        return unsigned(std::clamp(std::round(std::pow(0.65 * x, 1.75)), 1.0, 21.0));
+    }
+#endif
+
+    int frequency(unsigned id) const {
+        i64 samples = samples_of(id);
+        if (samples < 0) return -1;
         return 63 - __builtin_clzll(1 + samples);
     }
 
@@ -537,9 +564,14 @@ struct Index {
         // Training can stop sooner on the extra votes. The primary
         // method-5 sample is independent of the neighbor budget.
         if (!validation) limit = Neighbors::train_scan;
+#ifdef INFGRAM_L2P50
+        if (length <= 2 || (length >= 8 && std::equal(primary + 1, primary + 20, primary)))
+            limit = std::min(limit, 64);
+#else
         // Save the full budget for ambiguous matches. A short prefix
         // already has dense priors, and a long unanimous match is strong.
         if (length <= 2 || (length >= 8 && std::equal(primary + 1, primary + 20, primary))) limit = 64;
+#endif
 #endif
         Votes result(out);
         i64 available = matches.size() - skip.size();
@@ -686,6 +718,11 @@ struct Index {
             if (!sample20(matches, skip, n, out)) return false;
             if (!match_info) return true;
 #ifdef INFGRAM_TRACK2
+#ifdef INFGRAM_L2P50
+            if (validation && !ContextVotes::collect(*this, s, matches, skip, length,
+                                                      out + columns(support) - ContextVotes::columns))
+                return false;
+#endif
             if (raw_votes) return neighbors<RawVotes>(s, matches, skip, length, out, out + 28);
 #endif
             return neighbors<Neighbors>(s, matches, skip, length, out, out + 28);

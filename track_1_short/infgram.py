@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from track_1_short.config import HINT_COLUMNS, HINTS_100B, TRACK2, TRACK2_EAGER
+from track_1_short.config import HINT_COLUMNS, HINTS_100B, L2P50, SCORE_COLUMNS, TRACK2, TRACK2_EAGER
 from track_1_short.infgram_pool import NativePool
 
 
@@ -24,6 +24,8 @@ def _load_library():
         flags = ["-DINFGRAM_100B"] if HINTS_100B else []
         if TRACK2:
             flags.append("-DINFGRAM_TRACK2")
+        if L2P50:
+            flags.append("-DINFGRAM_L2P50")
         subprocess.run([os.getenv("CXX", "g++"), "-std=c++17", "-O3", "-march=native", "-fopenmp", "-shared",
                         "-fPIC", *flags, str(source), str(source.with_name("canonical_mask.cpp")), "-o", str(lib)], check=True)
         library = ctypes.CDLL(str(lib))
@@ -85,6 +87,8 @@ class Infgram:
         self.columns = support
         if self.match_info:
             self.columns = HINT_COLUMNS if support == 20 else support + 8
+        self.eval_columns = SCORE_COLUMNS if self.match_info and support == 20 else self.columns
+        self._calibration_buffers = []
         self._directory = None
         self._links = None
         self._minima = None
@@ -233,7 +237,7 @@ class Infgram:
         # Direct lookup has no continuation cache to hide random reads.
         threads = 24
         if TRACK2:
-            threads = 16 if TRACK2_EAGER and not os.getenv("INFGRAM_LINK_CACHE") else 10
+            threads = 16 if TRACK2_EAGER and not os.getenv("INFGRAM_LINK_CACHE") else (13 if L2P50 else 10)
         return cls(os.getenv("INFGRAM_INDEX", default_index),
                    method_train=int(os.getenv("INFGRAM_METHOD_TRAIN", "5")),
                    method_eval=int(os.getenv("INFGRAM_METHOD_EVAL", "5")),
@@ -241,7 +245,13 @@ class Infgram:
 
     def reserve_validation(self, batches, rows, columns=None):
         """Allocate empty output slots before the run. Only the validation reader consumes them."""
-        self._validation_buffers = [torch.empty((rows, columns or self.columns), dtype=torch.int32, pin_memory=self.pin_memory)
+        if L2P50:
+            from track_1_short.l2p50.scorer import ROWS, SHARDS
+            self._calibration_buffers = [
+                torch.empty((ROWS, self.eval_columns), dtype=torch.int32, pin_memory=self.pin_memory)
+                for _ in SHARDS
+            ]
+        self._validation_buffers = [torch.empty((rows, columns or self.eval_columns), dtype=torch.int32, pin_memory=self.pin_memory)
                                     for _ in range(batches)]
 
     def _prepare(self, inputs, cum_lengths, training, columns=None):
@@ -250,9 +260,11 @@ class Infgram:
         if (ids.ndim != 1 or bounds.ndim != 1 or len(bounds) < 2 or bounds[0] != 0
                 or bounds[-1] != len(ids) or np.any(bounds[1:] < bounds[:-1])):
             raise ValueError("Expected packed inputs and cumulative segment boundaries")
-        shape = (len(ids), columns or self.columns)
+        shape = (len(ids), self.eval_columns if L2P50 and not training else columns or self.columns)
         if not training and self._validation_buffers and self._validation_buffers[-1].shape == shape:
             output = self._validation_buffers.pop()
+        elif not training and self._calibration_buffers and self._calibration_buffers[-1].shape == shape:
+            output = self._calibration_buffers.pop()
         else:
             output = torch.empty(shape, dtype=torch.int32, pin_memory=self.pin_memory)
         return ids, bounds, output, self.method_train if training else self.method_eval
@@ -276,7 +288,7 @@ class Infgram:
             self.tokens.ctypes.data, self.table.ctypes.data, self.tokens.size, self.width,
             ids.ctypes.data + begin * ids.itemsize, end - begin, method, self.support, self.min_count,
             self.match_info, self.directory_ptr, self.links_ptr, self.minima_ptr,
-            self.inverse_ptr, self.inverse_width, not training, output.data_ptr() + begin * self.columns * output.element_size()))
+            self.inverse_ptr, self.inverse_width, not training, output.data_ptr() + begin * output.size(1) * output.element_size()))
 
     def submit(self, pool: ThreadPoolExecutor | NativePool, inputs, cum_lengths, *, training):
         columns = pool.columns if isinstance(pool, NativePool) else self.columns

@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="375" viewBox="0 0 1040 375" role="img" aria-labelledby="title description">
+  <title id="title">How two logit corrections change the entire distribution</title>
+  <desc id="description">In this illustrative example, the probability of coffee goes from 10% to 33.3%, warm from 20% to 8.3%, and all other tokens together from 70% to 58.3%. Their unnormalized mass stays at 0.70.</desc>
+  <rect x="0" y="0" width="1040" height="375" fill="#FFFFFF"/>
+  <rect x="270" y="26" width="21" height="21" fill="#116399" rx="3"/>
+  <text x="303" y="44" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#116399">coffee</text>
+  <rect x="465" y="26" width="21" height="21" fill="#A64B0C" rx="3"/>
+  <text x="498" y="44" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#A64B0C">warm</text>
+  <rect x="642" y="26" width="21" height="21" fill="#435B70" rx="3"/>
+  <text x="675" y="44" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#435B70">All other tokens</text>
+  <text x="30" y="119" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#142B40">Base</text>
+  <rect x="208" y="85" width="55.7" height="52" fill="#116399"/>
+  <text x="235.85" y="119" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle" fill="#FFFFFF">.10</text>
+  <rect x="263.7" y="85" width="111.4" height="52" fill="#A64B0C"/>
+  <line x1="263.7" y1="85" x2="263.7" y2="137" stroke="#FFFFFF" stroke-width="2"/>
+  <text x="319.4" y="119" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle" fill="#FFFFFF">.20</text>
+  <rect x="375.1" y="85" width="389.9" height="52" fill="#435B70"/>
+  <line x1="375.1" y1="85" x2="375.1" y2="137" stroke="#FFFFFF" stroke-width="2"/>
+  <text x="570.05" y="119" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle" fill="#FFFFFF">.70</text>
+  <text x="1008" y="119" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="end" fill="#142B40">1.00</text>
+  <text x="30" y="215" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#142B40">Reweighted</text>
+  <rect x="208" y="181" width="222.8" height="52" fill="#116399"/>
+  <text x="319.4" y="215" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle" fill="#FFFFFF">.40</text>
+  <rect x="430.8" y="181" width="55.7" height="52" fill="#A64B0C"/>
+  <line x1="430.8" y1="181" x2="430.8" y2="233" stroke="#FFFFFF" stroke-width="2"/>
+  <text x="458.65" y="215" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle" fill="#FFFFFF">.10</text>
+  <rect x="486.5" y="181" width="389.9" height="52" fill="#435B70"/>
+  <line x1="486.5" y1="181" x2="486.5" y2="233" stroke="#FFFFFF" stroke-width="2"/>
+  <text x="681.45" y="215" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="20" font-weight="700" text-anchor="middle" fill="#FFFFFF">.70</text>
+  <text x="1008" y="215" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="end" fill="#142B40">1.20</text>
+  <text x="30" y="311" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#142B40">Normalized</text>
+  <rect x="208" y="277" width="185.67" height="52" fill="#116399"/>
+  <text x="300.83" y="311" font-family="DejaVu Sans,Arial,sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#FFFFFF">⅓</text>
+  <rect x="393.67" y="277" width="46.42" height="52" fill="#A64B0C"/>
+  <line x1="393.67" y1="277" x2="393.67" y2="329" stroke="#FFFFFF" stroke-width="2"/>
+  <text x="416.87" y="311" font-family="DejaVu Sans,Arial,sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#FFFFFF">¹⁄₁₂</text>
+  <rect x="440.08" y="277" width="324.92" height="52" fill="#435B70"/>
+  <line x1="440.08" y1="277" x2="440.08" y2="329" stroke="#FFFFFF" stroke-width="2"/>
+  <text x="602.54" y="311" font-family="DejaVu Sans,Arial,sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#FFFFFF">⁷⁄₁₂</text>
+  <text x="1008" y="311" font-family="DejaVu Sans Mono,Consolas,monospace" font-size="22" font-weight="700" text-anchor="end" fill="#142B40">1.00</text>
+  <text x="1008" y="44" font-family="DejaVu Sans,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="end" fill="#435B70">Total</text>
+  <text x="491" y="168" font-family="DejaVu Sans,Arial,sans-serif" font-size="18.5" font-weight="500" text-anchor="middle" fill="#435B70">Multiply coffee by 4 and warm by ½</text>
+  <text x="491" y="264" font-family="DejaVu Sans,Arial,sans-serif" font-size="18.5" font-weight="500" text-anchor="middle" fill="#435B70">Divide all weights by 1.20</text>
+</svg>

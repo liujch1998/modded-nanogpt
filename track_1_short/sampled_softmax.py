@@ -33,7 +33,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from track_1_short.config import HINTS_100B
+from track_1_short.config import HINTS_100B, L2P50
 from track_1_short.perf.kernels.transpose import transpose_copy
 from track_1_short.perf.sampled_softmax_overlap import CandidateStaging, StagedCandidates
 from track_1_short.schedule import TrainingSchedule
@@ -51,7 +51,14 @@ CANDIDATES_BY_STAGE = {
 if HINTS_100B:
     # Ramp earlier and use the full vocabulary for all four extension steps.
     CANDIDATES_BY_STAGE.update({2: (14336, 24576), 3: (24576,)})
+if L2P50:
+    CANDIDATES_BY_STAGE = {0: (12288,), 1: (12288,), 2: (12288, 8192), 3: (8192,)}
 ALL_CANDIDATE_COUNTS = tuple(sorted({p for counts in CANDIDATES_BY_STAGE.values() for p in counts}))
+def candidate_groups(p: int) -> int:
+    """Number of independent sets packed into p staged rows."""
+    return 3 if L2P50 and p == 12288 else 1
+
+
 # Coprime with the vocabulary, so k * stride mod V is a permutation (record #360).
 NEGATIVE_STRIDE = 20011
 
@@ -78,7 +85,7 @@ class SampledLoss:
     rows_t: Tensor      # (D, P) e4m3: the same rows transposed, the backward's operand
     target_pos: Tensor  # (T_max,) int64: position in C of each token's target (first T rows are live)
     prefix_pos: Tensor  # (T_max,) int64: position in C of each token's prefix target, -1 if absent
-    vocab_pos: Tensor   # (V,) int32: position in C of each class, -1 if not a candidate
+    vocab_pos: Tensor   # (V,) or (groups, V) int32: position in C of each class, -1 if not a candidate
 
 
 class CandidateBuilder:
@@ -118,6 +125,16 @@ class CandidateBuilder:
         free = np.flatnonzero(~mark[:V])
         assert free.size >= need, f"only {free.size} free classes for {need}"
         return free[::max(1, free.size // need)][:need]
+
+    def segmented(self, width, targets, groups):
+        """Positions are relative to the segment. Only the candidate IDs are globally concatenated."""
+        assert len(targets) % groups == 0 and width % groups == 0
+        parts, positions = [], []
+        for piece in np.split(targets, groups):
+            ids, target_pos, _ = self.build(width // groups, piece, None)
+            parts.append(ids)
+            positions.append(target_pos.copy())  # build reuses scratch
+        return np.concatenate(parts), np.concatenate(positions), None
 
     def build(self, P: int, targets: np.ndarray, prefix_table: np.ndarray | None):
         """(candidates, target_pos, prefix_pos) for one microbatch; views into scratch.
@@ -170,14 +187,16 @@ class SampledSoftmax:
         self.candidates = torch.zeros(max_p, dtype=torch.int64, device=device)
         target_pos = torch.zeros(max_rows, dtype=torch.int64, device=device)
         prefix_pos = torch.full((max_rows,), -1, dtype=torch.int64, device=device)
-        vocab_pos = torch.empty(vocab_size, dtype=torch.int32, device=device)
+        groups = max(map(candidate_groups, p_values))
+        vocab_pos = torch.empty((groups, vocab_size), dtype=torch.int32, device=device)
         self.arange = torch.arange(max_p, dtype=torch.int32, device=device)
         # A (D, P) slice of a wider slab is not a valid _scaled_mm operand, so each P has its own pair.
         e4m3 = torch.float8_e4m3fn
         self.loss_inputs = {
             p: SampledLoss(candidates=self.candidates[:p], rows=torch.zeros(p, model_dim, dtype=e4m3, device=device),
                            rows_t=torch.zeros(model_dim, p, dtype=e4m3, device=device),
-                           target_pos=target_pos, prefix_pos=prefix_pos, vocab_pos=vocab_pos)
+                           target_pos=target_pos, prefix_pos=prefix_pos,
+                           vocab_pos=vocab_pos[:candidate_groups(p)] if candidate_groups(p) > 1 else vocab_pos[0])
             for p in p_values
         }
         self.reset()
@@ -203,6 +222,10 @@ class SampledSoftmax:
     def _stage(self, step: int, targets: np.ndarray) -> StagedCandidates:
         """Build step `step`'s candidate set on the host and copy it into a pinned slot."""
         P = self.counts[step]
+        groups = candidate_groups(P)
+        if groups > 1:
+            assert self.prefix_table is None
+            return self.staging.fill_slot(*self.builder.segmented(P, targets, groups))
         candidates, target_pos, prefix_pos = self.builder.build(P, targets, self.prefix_table)
         return self.staging.fill_slot(candidates, target_pos, prefix_pos)
 
@@ -250,6 +273,17 @@ class SampledSoftmax:
         # The cache is (D, V) with strides (1, D), so its transpose is a contiguous (V, D) row table;
         # the uint8 views move identical bytes.
         torch.index_select(lm_head_f8_col.T.view(torch.uint8), 0, cand, out=inputs.rows.view(torch.uint8))
+        groups = candidate_groups(P)
+        if groups > 1:
+            width = P // groups
+            rows = inputs.rows.view(groups, width, -1)
+            rows_t = inputs.rows_t.view(groups, -1, width)
+            for i in range(groups):
+                transpose_copy(rows[i].view(torch.uint8), rows_t[i].view(torch.uint8))
+            inputs.vocab_pos.fill_(-1)
+            positions = self.arange[:width].expand(groups, -1)
+            inputs.vocab_pos.scatter_(1, cand.view(groups, width), positions)
+            return
         transpose_copy(inputs.rows.view(torch.uint8), inputs.rows_t.view(torch.uint8))
         inputs.vocab_pos.fill_(-1)
         inputs.vocab_pos.index_copy_(0, cand, self.arange[:P])

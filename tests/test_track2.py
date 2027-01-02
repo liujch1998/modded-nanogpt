@@ -259,6 +259,11 @@ class Track2KernelTests(unittest.TestCase):
             engine = Infgram(folder, threads=2, match_info=True)
             inputs = np.array([7, 321, 123, 8, 123, 234, 9999], dtype=np.int32)
             bounds = [0, 3, 6, 7]
+            if config.L2P50:
+                # The wider context data uses a different validation layout.
+                with self.assertRaisesRegex(ValueError, "Raw votes"):
+                    NativePool(engine, raw_votes=True)
+                return
             with NativePool(engine, raw_votes=True) as pool:
                 self.assertEqual(pool.columns, 220)
                 engine.reserve_validation(1, len(inputs), columns=pool.columns)
@@ -456,8 +461,9 @@ class Track2KernelTests(unittest.TestCase):
         from track_1_short.model import gpt
         from track_1_short.model.gpt import GPT
 
-        self.assertEqual(gpt.ATTN_LAYERS, (0, 3, 8, 10))
-        self.assertEqual(gpt.MLP_LAYERS, (0, 3, 8, 10))
+        layers = (0, 1, 2, 3, 5, 8, 9, 10) if config.L2P50 else (0, 3, 8, 10)
+        self.assertEqual(gpt.ATTN_LAYERS, layers)
+        self.assertEqual(gpt.MLP_LAYERS, layers)
         self.assertEqual(gpt.NUM_MLP_SLOTS, len(gpt.MLP_LAYERS))
         self.assertEqual(gpt.VALUE_EMBED_LAYERS, (8, 10))
         # Exercise the actual weight refresh without allocating the full model.
@@ -466,7 +472,7 @@ class Track2KernelTests(unittest.TestCase):
         net.device = torch.device("cuda")
         net.init_mlp(config.MODEL_DIM)
         self.assertFalse(net.mlp_bank.frozen_matrices)
-        self.assertEqual(net.mlp_bank.reshape[0], 8)
+        self.assertEqual(net.mlp_bank.reshape[0], 2 * len(layers))
         net.mlp_bank.data = net.mlp_bank.data.to(device=net.device, dtype=torch.bfloat16)
         net.mlp_bank.data[:, 1].uniform_(-.1, .1)
         net.post_lambdas = torch.arange(22, device=net.device).reshape(11, 2).float() / 7
@@ -540,7 +546,8 @@ class Track2KernelTests(unittest.TestCase):
         rows = prior.project(noise)
         self.assertTrue(torch.equal(original, noise))
         self.assertTrue(torch.equal(rows, prior.project(noise)))
-        torch.testing.assert_close(rows.square().mean(1), torch.full((256,), 0.065 ** 2, device="cuda"))
+        reference_dim = 256 if config.L2P50 else noise.size(1)
+        torch.testing.assert_close(rows.square().sum(1), torch.full((256,), reference_dim * 0.065 ** 2, device="cuda"))
         # A zero table must never yield a NaN.
         prior.pairs[0].zero_()
         self.assertEqual(torch.count_nonzero(prior.project(noise)), 0)
